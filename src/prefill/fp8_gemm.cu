@@ -18,6 +18,7 @@
 // load or a store of its own; the tile's token scales are copied into shared memory at the block's start for the same
 // reason.  FP32 outputs go straight from the accumulators.
 #include "basalt/prefill/fp8_gemm.hpp"
+#include "basalt/kernels/fp8_tma/common.cuh"
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -88,15 +89,6 @@ __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, 
 }
 __device__ __forceinline__ void ldsm2(unsigned& r0, unsigned& r1, unsigned a) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(a));
-}
-// m16n8k32 e4m3 x e4m3 -> f32, block-scaled with both scales 0x7f (2^0): the raw dot product at full accumulate rate
-__device__ __forceinline__ void mma_e4m3(float& c0, float& c1, float& c2, float& c3, unsigned a0, unsigned a1, unsigned a2,
-                                         unsigned a3, unsigned b0, unsigned b1) {
-    constexpr unsigned short z = 0;
-    asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
-                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0x7Fu), "h"(z), "h"(z), "r"(0x7Fu), "h"(z), "h"(z));
 }
 __device__ __forceinline__ void mb_init(unsigned long long* b, unsigned n) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su(b)), "r"(n) : "memory");
@@ -255,7 +247,7 @@ __global__ void __launch_bounds__(NT, 1) gemm_kernel(const __grid_constant__ Arg
             for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
                 for (int mr = 0; mr < MR; ++mr)
-                    mma_e4m3(acc[mt][mr][0], acc[mt][mr][1], acc[mt][mr][2], acc[mt][mr][3], af[slot][mt][0], af[slot][mt][1],
+                    kernels::fp8_tma::mma_fp8_e4m3(acc[mt][mr][0], acc[mt][mr][1], acc[mt][mr][2], acc[mt][mr][3], af[slot][mt][0], af[slot][mt][1],
                              af[slot][mt][2], af[slot][mt][3], bf[slot][mr][0], bf[slot][mr][1]);
         }
         // the stage's reads (generic proxy) are ordered before the producer's async-proxy refill

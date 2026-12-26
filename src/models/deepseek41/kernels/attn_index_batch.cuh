@@ -239,9 +239,17 @@ int device_sms() {
 template <int kTok>
 void launch_idx_score_tc(dim3 g, cudaStream_t s, const float* iq, const float* iw, const int32_t* pos, int n_tokens,
                          const uint8_t* ik, int n_comp, int ratio, float w_scale, float* scores) {
+#if BASALT_CUDA_CC == 110
+    // Each CTA takes 64 TMEM columns per token. Cap the grid at one wave to reuse the packed queries.
+    constexpr int kt = std::min(kTok, kTcTok);
+    g.y = (n_tokens + kt - 1) / kt;
+    g.x = std::min(g.x, (8 * device_sms() / kt + g.y - 1) / g.y);
+    idx_score_tc_kernel<kt><<<g, kt * kTcRows, 0, s>>>(iq, iw, pos, n_tokens, ik, n_comp, ratio, w_scale, scores);
+#else
     constexpr size_t kSmem = tc_smem_bytes<kTok>();
     static_assert(kSmem <= 49152, "MXFP4 indexer smem fits in default 48 KB dynamic shared memory");
     idx_score_tc_kernel<kTok><<<g, kTok * 64, kSmem, s>>>(iq, iw, pos, n_tokens, ik, n_comp, ratio, w_scale, scores);
+#endif
 }
 
 void run_level2_tc(const IndexerArgs& a, const float* iq, const float* iw, const int32_t* pos, int n_tokens,

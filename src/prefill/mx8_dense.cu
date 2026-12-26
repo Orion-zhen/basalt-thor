@@ -1,7 +1,12 @@
 // src/prefill/mx8_dense.cu - see include/basalt/prefill/mx8_dense.hpp.
 // The schedule is i8_gemm's (NInfer's row-scaled A8 TMA schedule, Apache-2.0: see THIRD_PARTY_LICENSES): one producer
-// warp streams TMA tiles through a two-stage mbarrier ring, the consumer warps accumulate the whole K in registers, one
-// CTA per SM loops over the output tiles (tokens fastest), so a tile's epilogue runs under the next tile's first loads.
+// warp streams TMA tiles through an mbarrier ring. One CTA per SM loops over the output tiles (tokens fastest),
+// so a tile's epilogue runs under the next tile's first loads.
+//
+// With tcgen05, three stages overlap TMA, weight repacking by eight consumer warps and 128 x 128 MMA. TMA
+// swizzles A. Repacking clears both codes and scales for 0xFF blocks so even large activations give zero.
+// The FP32 chain stays in TMEM until the consumers drain it into the same warp epilogues.
+// Other targets accumulate in registers as follows.
 //
 // The weights stay in the pack's 132-byte blocks. A tiled TMA box must start on a 16-byte boundary of the row, and block
 // kt starts at byte 132 kt, 4 kt mod 16 past one: a stage is one block (128 K), its weight box 144 bytes x 128 rows from
@@ -14,13 +19,15 @@
 //
 // The mma is moe_mxfp8's: kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32, the activations A (m16) and the weight
 // rows B (n8), byte KS of each 4-scale word for k32 step KS; an output's chain is K in order from zero, so its bits are
-// moe_mxfp8::run's. A weight scale byte 0xFF (NaN; the converter never writes one) is read as 0x00, 2^-127, as moe_mxfp8
-// reads it.
+// moe_mxfp8::run's for converted weights. The warp MMA path maps 0xFF (never emitted by the converter) to 2^-127.
 //
 // The ldmatrix, mbarrier and TMA primitives are fp8_tma/common.cuh's.
 #include "basalt/prefill/mx8_dense.hpp"
 
 #include "basalt/kernels/fp8_tma/common.cuh"
+#if BASALT_CUDA_CC == 110
+#include "basalt/kernels/tcgen05.cuh"
+#endif
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mxfp8_scale.cuh"
 
@@ -39,11 +46,22 @@
 namespace basalt::prefill::mxfp8 {
 namespace {
 namespace ft = basalt::kernels::fp8_tma;
-
-constexpr int BR = 128, BK = 128, ST = 2;            // weight rows, K per stage (one block), stages
+constexpr int ST = BASALT_CUDA_CC == 110 ? 3 : 2;
+constexpr int BR = 128, BK = 128;                     // weight rows, K per stage (one block)
 constexpr int BLK = 132;                              // sizeof(block_mxfp8)
 constexpr int BW = 144;                               // a weight row's bytes in a stage
 constexpr int WGT = ST * BR * BW;
+
+struct Scratch {
+#if BASALT_CUDA_CC == 110
+    unsigned char b[ST][BR * BK];   // starts at the end of the two 1024-byte-aligned TMA rings
+    unsigned sa[ST][128], sb[ST][BR];
+    float out[128 * BR];
+    kernels::tc05::State mma;
+#endif
+    std::uint64_t full[ST], empty[ST];
+};
+
 // A tile of BT tokens: WT x WR consumer warps, each BT / WT tokens x BR / WR rows
 template <int BT_, int WT_, int WR_>
 struct Cfg {
@@ -52,13 +70,23 @@ struct Cfg {
     static constexpr int WTOK = BT / WT, WROW = BR / WR;
     static constexpr int MT = WTOK / 16, MR = WROW / 8;          // a warp's mma tiles
     static constexpr int ACT = ST * BT * BK;
-    static constexpr int SMEM = ACT + WGT + 2 * ST * 8;          // the stages, the ring's barriers
+    static constexpr int SMEM = ACT + WGT + sizeof(Scratch);
+#if BASALT_CUDA_CC == 110
+    static constexpr int EMPTY_ARRIVALS = 1;   // tcgen05.commit releases the slot
+    static_assert(BT == 128 && NT == 256 + 32 && WGT % 1024 == 0 && SMEM <= 227 * 1024);
+#else
+    static constexpr int EMPTY_ARRIVALS = WT * WR;
     static_assert(SMEM <= 99 * 1024 && MR % 4 == 0 && WTOK % 16 == 0,
                   "one CTA an SM; the BF16 runs store four row pairs at a time");
+#endif
     static_assert(ACT % 1024 == 0 && (BR * BW) % 128 == 0, "the boxes land 128-byte aligned (the swizzled ones 1024)");
 };
+#if BASALT_CUDA_CC == 110
+using Tile = Cfg<128, 4, 2>;
+#else
 // 192 tokens, 12 consumer warps 6 x 2 at 32 x 64 (Cfg keeps the tile's derived sizes and their checks in one place)
 using Tile = Cfg<192, 6, 2>;
+#endif
 
 void ck(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -102,6 +130,74 @@ __device__ __forceinline__ void quad_transpose(unsigned (&w)[4], int q) {
         }
 }
 
+// the TMA 128-byte swizzle of a [rows][128] tile
+__device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
+
+#if BASALT_CUDA_CC == 110
+namespace tc05 = basalt::kernels::tc05;
+// Only the eight consumer warps participate. The producer can already be waiting for an empty slot.
+__device__ __forceinline__ void consumer_sync() { asm volatile("barrier.sync 1, 256;" ::: "memory"); }
+
+// Invert scale_index so consecutive lanes store consecutive A scale words.
+__device__ __forceinline__ int scale_row(int tid) { return ((tid & 127) >> 2) + (tid & 3) * 32; }
+
+// Each warp restores one 16-row tile. A lane splits the low and high halves of two words into rows r and r+8.
+__device__ __forceinline__ void unpack_pairs(int tid, const unsigned char* weights, unsigned char* b, unsigned* sb) {
+    const int tile = tid >> 5, lane = tid & 31, row = tile * 16 + (lane & 7);
+    const unsigned* w = reinterpret_cast<const unsigned*>(weights + tile * 2048) + lane;
+    const auto* sp = reinterpret_cast<const uint16_t*>(weights + BR * BK + tile * 64) + (lane & 7);
+    unsigned a = 0, c = 0;
+#pragma unroll
+    for (int i = 0; i < BK / 32; ++i) {
+        const unsigned pair = sp[i * 8];
+        const bool zero_a = (pair & 255) == 255, zero_c = (pair >> 8) == 255;
+        a |= (zero_a ? 0u : pair & 255) << (8 * i);
+        c |= (zero_c ? 0u : pair >> 8) << (8 * i);
+#pragma unroll
+        for (int j = 2 * i; j < 2 * i + 2; ++j) {
+            const unsigned lo = w[j * 64], hi = w[j * 64 + 32];
+            const int k = j * 16 + (lane >> 3) * 4;
+            *reinterpret_cast<unsigned*>(b + sw(row, k)) = zero_a ? 0u : __byte_perm(lo, hi, 0x5410);
+            *reinterpret_cast<unsigned*>(b + sw(row + 8, k)) = zero_c ? 0u : __byte_perm(lo, hi, 0x7632);
+        }
+    }
+    if (lane < 8) {
+        sb[tc05::scale_index(row)] = a;
+        sb[tc05::scale_index(row + 8)] = c;
+    }
+}
+
+// The TMA slot and its repacked operands share a lifetime. MMA completion releases both to the producer.
+template <bool PAIRS>
+__device__ __forceinline__ void tc_product(const Args& p, Scratch& sm, const unsigned char* act,
+                                            const unsigned char* wt, int tid, int tok0, int& n) {
+    constexpr int BT = Tile::BT;
+    const auto* scales = reinterpret_cast<const unsigned*>(p.a_scale);
+    const int row = scale_row(tid);
+    const int64_t sa0 = (int64_t) (tok0 + row) * p.k_tiles;
+    const bool live = tid < BT && tok0 + row < p.ntok;
+    unsigned next = live ? __ldg(scales + sa0) : 0u;
+    for (int kt = 0; kt < p.k_tiles; ++kt, ++n) {
+        const int st = n % ST;
+        const unsigned sfa = next;
+        if (live && kt + 1 < p.k_tiles) next = __ldg(scales + sa0 + kt + 1);
+        ft::cta_mbarrier_wait(sm.full + st, (n / ST) & 1u);
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        if (tid < BT) sm.sa[st][tc05::scale_index(row)] = sfa;
+        const auto* weights = wt + st * BR * BW;
+        if constexpr (PAIRS) unpack_pairs(tid, weights, sm.b[st], sm.sb[st]);
+        else tc05::unpack_mx8(tid, weights, (kt * BLK) & 15, sm.b[st], sm.sb[st]);
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        consumer_sync();
+        if (tid == 0) tc05::issue_mx(sm.mma.base, act + st * BT * BK, sm.b[st], sm.sa[st], sm.sb[st], kt != 0, sm.empty[st]);
+    }
+    // The last commit covers all preceding MMAs, even across ring wraparound.
+    ft::cta_mbarrier_wait(sm.empty + (n - 1) % ST, ((n - 1) / ST) & 1u);
+    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+    tc05::drain(sm.mma.base, sm.out, tid);
+    consumer_sync();
+}
+#else
 // moe_mxfp8's mma: byte `bid` of each thread's scale word scales k32 step bid
 __device__ __forceinline__ void mma_mx(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1, unsigned sfa,
                                        unsigned sfb, unsigned short bid) {
@@ -112,8 +208,7 @@ __device__ __forceinline__ void mma_mx(float (&c)[4], const unsigned (&a)[4], un
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"(bid), "h"(tid), "r"(sfb),
                    "h"(bid), "h"(tid));
 }
-// the TMA 128-byte swizzle of a [rows][128] tile
-__device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
+#endif
 
 __device__ __forceinline__ void tma_load_3d(void* destination, const CUtensorMap* map, int c0, int c1, int c2,
                                             std::uint64_t* barrier) {
@@ -130,12 +225,16 @@ template <class C, bool RELU2 = false, bool PAIRS = false>
 __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, unsigned char* raw) {
     static_assert(!(RELU2 && PAIRS), "paired layout is used only on plain dense outputs");
     static_assert(!PAIRS || BR * BW >= 16384 + 512, "paired 8-tile codes (16384 B) + scales (512 B) fit one stage");
-    constexpr int BT = C::BT, WT = C::WT, WR = C::WR, NT = C::NT, WTOK = C::WTOK, WROW = C::WROW, MT = C::MT, MR = C::MR;
+    constexpr int BT = C::BT, WR = C::WR, NT = C::NT, WTOK = C::WTOK, WROW = C::WROW, MT = C::MT, MR = C::MR;
     constexpr int ACT = C::ACT;
     unsigned char* act = raw;
     unsigned char* wt = raw + ACT;
-    std::uint64_t* full = reinterpret_cast<std::uint64_t*>(raw + ACT + WGT);
-    std::uint64_t* empty = full + ST;
+    auto& sm = *reinterpret_cast<Scratch*>(raw + ACT + WGT);
+    std::uint64_t* full = sm.full;
+    std::uint64_t* empty = sm.empty;
+#if BASALT_CUDA_CC == 110
+    if (threadIdx.x < 32) tc05::allocate(sm.mma);
+#endif
     // tile b: its segment, first weight row and first token. The raster: p.group token tiles at a time, token tiles
     // fastest inside the group, then the next row tile; the group's activations stay in L2 while every row tile sweeps
     // by, so each weight is read once a group and each activation once
@@ -153,7 +252,7 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
 #pragma unroll
         for (int s = 0; s < ST; ++s) {
             ft::cta_mbarrier_init(full + s, 1);
-            ft::cta_mbarrier_init(empty + s, WT * WR);
+            ft::cta_mbarrier_init(empty + s, C::EMPTY_ARRIVALS);
         }
         ft::cta_mbarrier_fence_init();
     }
@@ -189,14 +288,23 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
         return;
     }
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wtk = warp / WR, wrw = warp % WR;
-    const int am = lane >> 3, a_row = (lane & 7) + ((am & 1) << 3), a_col = (am >> 1) * 16;
     const int g = lane >> 2, q = lane & 3;
-    const int sfa_row = ((lane & 1) << 3) | g;   // the token whose scale this thread hands the mma (moe_mxfp8's)
-    const int a_words = p.k_tiles;               // scale words a token
     int n = 0;
     for (int b = cta; b < p.tiles; b += ctas) {
         int si, row0, tok0;
         tile(b, si, row0, tok0);
+#if BASALT_CUDA_CC == 110
+        tc_product<PAIRS>(p, sm, act, wt, tid, tok0, n);
+        float acc[MT][MR][4];
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+            for (int mr = 0; mr < MR; ++mr)
+                tc05::fragment(acc[mt][mr], sm.out, wtk * WTOK + mt * 16 + g, wrw * WROW + mr * 8 + 2 * q);
+#else
+        const int am = lane >> 3, a_row = (lane & 7) + ((am & 1) << 3), a_col = (am >> 1) * 16;
+        const int sfa_row = ((lane & 1) << 3) | g;
+        const int a_words = p.k_tiles;
         // this thread's tokens' scale words: tok_a + 16 mt (a token past the call: a zero word)
         const int tok_a = tok0 + wtk * WTOK + sfa_row;
         const unsigned* sa_ptr = reinterpret_cast<const unsigned*>(p.a_scale) + (int64_t) tok_a * a_words;
@@ -235,7 +343,7 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
 #pragma unroll
                 for (int mr = 0; mr < MR; ++mr) {
                     const unsigned v = *reinterpret_cast<const uint32_t*>(ws + mr * 8 * BW);
-                    sfb[mr] = v & ~__vcmpeq4(v, 0xffffffffu);   // a NaN scale byte (0xFF) as 0x00, as moe_mxfp8 takes it
+                    sfb[mr] = v & ~__vcmpeq4(v, 0xffffffffu);   // a NaN scale byte (0xFF) as 0x00
                 }
             }
             unsigned af[2][MT][4], bf[2][MR][2];
@@ -282,6 +390,7 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
             __syncwarp();
             if (lane == 0) ft::cta_mbarrier_arrive(empty + st);
         }
+#endif
         const Seg& sg = p.seg[si];
         const int rw = row0 + wrw * WROW;
         if constexpr (RELU2) {
@@ -396,6 +505,9 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
             }
         }
     }
+#if BASALT_CUDA_CC == 110
+    if (tid < 32) tc05::release(sm.mma);
+#endif
 }
 
 template <class C, bool RELU2 = false, bool PAIRS = false>

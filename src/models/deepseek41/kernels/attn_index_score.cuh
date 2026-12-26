@@ -26,6 +26,9 @@
 #include "attn_index_common.cuh"
 
 #include "basalt/models/deepseek41/attn_index.hpp"
+#if BASALT_CUDA_CC == 110
+#include "basalt/kernels/tcgen05.cuh"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -115,6 +118,12 @@ __global__ void idx_score_kernel(const float* __restrict__ iq, const float* __re
     }
 }
 
+#if BASALT_CUDA_CC == 110
+namespace tc05 = basalt::kernels::tc05;
+constexpr int kTcTok = 4, kTcRows = 128, kTcScoreBlocks = 128;
+constexpr int kL2Threads = kTcRows, kL2Blocks = 1, kL2Smem = 0;
+static_assert(kIdxHeads == 32 && kIdxDim == 128 && kIdxRowBytes == 80);
+#else
 // Block-scaled MXFP4 tensor-core indexer scoring for CacheFormat::Fp8: queries (already rounded to E2M1 with
 // power-of-two UE8M0 scales per 32 by idx_rope_round_kernel) are packed once per warp directly into MMA operand
 // registers, and the 80-byte FP4p key rows (64 B E2M1 codes + 4 B UE8M0 scales + 12 B pad) stream via 2-stage
@@ -159,6 +168,7 @@ __device__ __forceinline__ void mma16864_mxfp4(float c[4], const uint32_t a[4], 
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
           "r"(sfa), "h"(kId), "h"(kId), "r"(sfb), "h"(kId), "h"(kId));
 }
+#endif
 
 // Pack 8 scaled floats into 8 consecutive E2M1 nibbles (even index in the low nibble, matching cache_rows.cuh).
 __device__ __forceinline__ uint32_t pack_e2m1x8(float4 f0, float4 f1, float inv_s) {
@@ -192,6 +202,122 @@ __device__ __forceinline__ uint32_t pack_q_group32(const float* q_g32, int tig, 
     return pack_e2m1x8(f0, f1, inv_s);
 }
 
+#if BASALT_CUDA_CC == 110
+// Keys are the 128 rows of A. Each token supplies 32 columns of B, so even decode fills a 128x32 MMA.
+// The two K=64 steps select the low and high pairs of UE8M0 bytes in each row's scale word.
+template <int N>
+__device__ __forceinline__ void idx_mxfp4(unsigned d, const void* keys, const void* q, const void* sk, const void* sq) {
+    const unsigned ta = d + N, tb = ta + 4;
+    tc05::copy_scales(ta, sk);
+    tc05::copy_scales(tb, sq);
+    const uint64_t da = tc05::descriptor<64>(keys), db = tc05::descriptor<64>(q);
+#pragma unroll
+    for (unsigned i = 0; i < 2; ++i) {
+        const unsigned id = (8u << 24) | ((N / 8) << 17) | (1u << 23) | (1u << 10) | (1u << 7) | (i << 30) | (i << 5);
+        asm volatile("{ .reg .pred p; setp.ne.u32 p, %6, 0;\n"
+                     "tcgen05.mma.cta_group::1.kind::mxf4.block_scale.scale_vec::2X [%0], %1, %2, %3, [%4], [%5], p; }"
+                     :: "r"(d), "l"(da + 2 * i), "l"(db + 2 * i), "r"(id), "r"(ta), "r"(tb), "r"(i) : "memory");
+    }
+}
+
+// One thread per key. Keep the warp scorer's pairings and reduction order within each 16-head half.
+__device__ __forceinline__ float idx_half_score(const float (&v)[16], float w, int h) {
+    float s[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        s[i] = fmaxf(v[i], 0.f) * __shfl_sync(0xffffffffu, w, h + i) +
+               fmaxf(v[i + 8], 0.f) * __shfl_sync(0xffffffffu, w, h + i + 8);
+#pragma unroll
+    for (int m = 4; m; m >>= 1)
+#pragma unroll
+        for (int i = 0; i < m; ++i) s[i] += s[i + m];
+    return s[0];
+}
+
+template <int kTok>
+__device__ __forceinline__ void idx_score_tc05(const float* iq, const float* iw, const int32_t* pos, int n_tokens,
+                                               const uint8_t* ik, int n_comp, int ratio, float w_scale, float* scores,
+                                               int block_size = 0, const int32_t* cand_ids = nullptr,
+                                               const int32_t* cand_n = nullptr) {
+    // Round N accumulators plus eight scale columns up to a power of two.
+    constexpr int N = kTok * kIdxHeads, kCols = 2 * N;
+    static_assert(kTok == 1 || kTok == 2 || kTok == 4);
+    __shared__ __align__(512) uint4 keys[kTcRows * 4];
+    __shared__ __align__(512) unsigned q[N * 16];
+    __shared__ __align__(16) unsigned sk[128], sq[128];
+    __shared__ tc05::State state;
+    const int tid = threadIdx.x, row = tid & 127, tok = tid >> 7;
+    const int t0 = blockIdx.y * kTok, t = t0 + tok;
+    const int nv = t < n_tokens ? min(n_comp, (pos[t] + 1) / ratio) : 0;
+    // Level 2 gathers into compact slots. Full and Level 1 share each key tile across the CTA's tokens.
+    const int cn = cand_ids ? cand_n[t] : 0;
+    const bool gather = cand_ids && cn < (n_comp + block_size - 1) / block_size;
+    const int count = gather ? cn * block_size : (kTok == 1 ? nv : eff_rows(pos, n_tokens, ratio, n_comp));
+    const int start = blockIdx.x * kTcRows;
+    if (start >= count) return;
+    if (tid < 32) tc05::allocate<kCols>(state);
+
+    // Four lanes pack one query head into the same 64-byte swizzle as the key codes.
+    const int h = tid >> 2, lane = tid & 3;
+    const float w = t < n_tokens ? iw[t * kIdxHeads + (tid & 31)] * w_scale : 0.f;
+    unsigned scales = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        unsigned sb = 0, codes = 0;
+        if (t < n_tokens) codes = pack_q_group32(iq + ((size_t) t0 * kIdxHeads + h) * kIdxDim + i * 32, lane, sb);
+        q[h * 16 + (i ^ ((h >> 1) & 3)) * 4 + lane] = codes;
+        scales |= sb << (8 * i);
+    }
+    if (lane == 0) sq[tc05::scale_index(h)] = scales;
+    if (tid >= N && tid < 128) sq[tc05::scale_index(tid)] = 0;
+
+    unsigned phase = 0;
+    for (int base = start; base < count; base += gridDim.x * kTcRows) {
+        const int ci = base + row;
+        int j = ci;
+        if (gather && ci < count) j = cand_ids[(size_t) t * kMaxCandBlocks + ci / block_size] * block_size + ci % block_size;
+        const bool valid = ci < count && (!gather || (j >= 0 && j < nv));
+        const uint8_t* key = ik + (size_t) (valid ? j : 0) * kIdxRowBytes;
+#pragma unroll
+        for (int i = 0; i < 4; i += kTok) {
+            const int c = i + tok;
+            keys[row * 4 + (c ^ ((row >> 1) & 3))] = reinterpret_cast<const uint4*>(key)[c];
+        }
+        if (tok == 0) sk[tc05::scale_index(row)] = reinterpret_cast<const unsigned*>(key)[16];
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        __syncthreads();
+        const unsigned d = state.base;
+        if (tid == 0) {
+            asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+            idx_mxfp4<N>(d, keys, q, sk, sq);
+            tc05::commit(state.done);
+        }
+        tc05::wait(state, phase);
+        phase ^= 1;
+        const unsigned addr = d + ((row & 96) << 16) + tok * kIdxHeads;
+        float lo[16], hi[16];
+        tc05::load16(addr, lo);
+        tc05::load16(addr + 16, hi);
+        tc05::wait_load();
+        const float s = idx_half_score(lo, w, 0) + idx_half_score(hi, w, 16);
+        if (t < n_tokens && ci < count) scores[(size_t) t * n_comp + ci] = j >= 0 && j < nv ? s : -INFINITY;
+    }
+    __syncthreads();
+    if (tid < 32) tc05::release<kCols>(state);
+}
+
+template <int kTok>
+__global__ void idx_score_tc_kernel(const float* iq, const float* iw, const int32_t* pos, int n_tokens,
+                                    const uint8_t* ik, int n_comp, int ratio, float w_scale, float* scores) {
+    idx_score_tc05<kTok>(iq, iw, pos, n_tokens, ik, n_comp, ratio, w_scale, scores);
+}
+
+__global__ void idx_score_l2_tc_kernel(const float* iq, const float* iw, const int32_t* pos, const uint8_t* ik,
+                                       int n_comp, int ratio, int block_size, const int32_t* cand_ids,
+                                       const int32_t* cand_n, float w_scale, float* scores) {
+    idx_score_tc05<1>(iq, iw, pos, gridDim.y, ik, n_comp, ratio, w_scale, scores, block_size, cand_ids, cand_n);
+}
+#else
 // Load a warp's 16 query heads [half * 16 .. half * 16 + 15] of `tok_idx` directly into m16n8k64 operand registers.
 // `valid` must be warp-uniform.
 __device__ __forceinline__ void load_q_mxfp4(const float* iq, int tok_idx, int half, bool valid,
@@ -476,6 +602,7 @@ __global__ void __launch_bounds__(kL2Threads, 6) idx_score_l2_tc_kernel(
     }
     cp_wait<0>();
 }
+#endif
 
 // Best score per block, plus 1e30 on the block holding the newest visible row.
 __global__ void block_max_kernel(const float* __restrict__ scores, const int32_t* __restrict__ pos, int n_comp,

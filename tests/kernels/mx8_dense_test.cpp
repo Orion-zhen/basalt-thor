@@ -750,6 +750,31 @@ int run_paired_tests(bool bench_full) {
             std::printf("| %-12s | %4lld | %4lld | %5lld | %12.1f | %12.1f | %6.2fx |\n", s.name, (long long) s.N,
                         (long long) s.K, (long long) T, us_old, us_new, us_old / us_new);
         }
+#if BASALT_CUDA_CC == 110
+        // Reuse the buffers after timing. A scale of 2^100 exposes residual codes in either half of a pair.
+        if (!bench_full && &s == &shapes.front()) {
+            constexpr int N = 128, K = 512, stride = K / 128 * 132;
+            std::vector<uint8_t> w(N * stride, 0x7e);
+            for (int row : {0, 9}) std::memset(w.data() + row * stride, 0xff, 4);
+            const auto wp = pack_pairs_host(w, N, K);
+            ck(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice), "zero block");
+            ck(cudaMemcpy(dwp, wp.data(), wp.size(), cudaMemcpyHostToDevice), "paired zero block");
+            ck(cudaMemset(d_act, 0, mx::act_bytes(1, K)), "zero activation");
+            ck(cudaMemset(d_act, 0x38, 128), "unit codes");
+            ck(cudaMemset(static_cast<uint8_t*>(d_act) + K, 227, 4), "large scales");
+            const mx::DenseOut plain{dw, N, y_ref, N}, paired{dwp, N, y_got, N};
+            mx::dense(&plain, 1, K, d_act, 1, false, nullptr);
+            mx::dense_paired(paired, K, d_act, 1, false, nullptr);
+            for (const float* y : {y_ref, y_got}) {
+                float out[N];
+                ck(cudaMemcpy(out, y, sizeof(out), cudaMemcpyDeviceToHost), "zero block result");
+                if (out[0] != 0 || out[9] != 0) {
+                    std::printf("%s: nonzero output from 0xff blocks\n", y == y_ref ? "plain" : "paired");
+                    ++fails;
+                }
+            }
+        }
+#endif
         cudaEventDestroy(e0);
         cudaEventDestroy(e1);
         cudaFree(dw);

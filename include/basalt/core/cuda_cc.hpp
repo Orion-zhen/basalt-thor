@@ -1,6 +1,6 @@
 // include/basalt/core/cuda_cc.hpp - the one compute capability this build's kernels are compiled for.
 //
-// 12.0 is a discrete Blackwell card; 12.1 is the integrated Blackwell GPU of a system-on-chip. The
+// 12.0 is a discrete Blackwell card. Integrated GPUs use 11.0 or 12.1. The
 // build sets BASALT_CUDA_CC (cmake/target_arch.cmake) from CMAKE_CUDA_ARCHITECTURES; every "is this card ours" check
 // reads these names, so no file spells the number.
 #pragma once
@@ -13,7 +13,7 @@
 
 namespace basalt::core {
 
-inline constexpr int kCudaCC = BASALT_CUDA_CC;          ///< 120 or 121
+inline constexpr int kCudaCC = BASALT_CUDA_CC;          ///< 110, 120 or 121
 inline constexpr int kCudaCCMajor = kCudaCC / 10;
 inline constexpr int kCudaCCMinor = kCudaCC % 10;
 
@@ -32,9 +32,9 @@ inline constexpr bool cuda_cc_peer_compiled(int major, int minor) {
     return false;
 }
 
-/// "sm_120" / "sm_121", for messages.
+/// Architecture name for messages.
 inline std::string cuda_cc_name() { return "sm_" + std::to_string(kCudaCC); }
-/// "12.0" / "12.1", for messages.
+/// Compute capability for messages.
 inline std::string cuda_cc_dotted() { return std::to_string(kCudaCCMajor) + "." + std::to_string(kCudaCCMinor); }
 
 /// For a card of the project's other Blackwell (12.1 under a 12.0 build, 12.0 under a 12.1 build): what the card is, what the

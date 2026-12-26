@@ -246,10 +246,12 @@ __global__ void quantize_bf16_kernel(const uint16_t* __restrict__ x, const int32
     }
 }
 
+#if BASALT_CUDA_CC != 110
 template <bool GATHER, bool SWIGLU> void launch_batch(const BatchGemmArgs& a, dim3 grid, cudaStream_t s) {
     batch_gemm_kernel<GATHER, SWIGLU><<<grid, kThreads, kBatchSmem, s>>>(a);
     ck(cudaGetLastError(), "batch_gemm");
 }
+#endif
 
 
 }  // namespace

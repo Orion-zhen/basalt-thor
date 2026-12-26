@@ -1,17 +1,22 @@
 # AGENTS.md
 
-Basalt is a local inference engine built for NVIDIA Blackwell (sm_120, and sm_121 on the integrated Blackwell of an Arm64
-machine) on Linux and Windows. A model runs on one Blackwell GPU, optionally with more GPUs as peer expert tiers, and, for the mixture-of-experts models, system RAM holding the rest (a dense model runs fully on one GPU). The C++/CUDA engine is in `src/` and `include/`, each model's own code under `src/models/<model>`, and the Python server with an OpenAI- and Anthropic-compatible API is in `serve/`.
+本仓库是 Basalt 的下游分支，专为本机 NVIDIA Jetson Thor（`sm_110`）优化。
 
-## Rules
+## 开发原则
 
-[CONTRIBUTING.md](CONTRIBUTING.md) is the project's rulebook and applies to agents in full: scope, platform and model layering, one fast path, what every change must include, benchmark hygiene, commits and docs. The rules below are only for agents.
+本分支定期同步上游。为减少合并冲突和维护成本：
 
-- **Design the end state first.** Before writing code, design the architecture properly and read similar code. If a model already implements the feature, reuse that logic or make it shared. Do not propose features or improvements before testing them and checking the architecture.
-- **Flag odd numbers.** Sanity-check every result before reporting it (size against speed, run-to-run spread, earlier numbers) and report anything odd with its suspected cause.
-- **Read before answering.** Check the code, docs and existing results before stating a fact about Basalt.
-- **Prevent duplicate PRs and require evidence.** Before proposing or opening a PR, check open issues and PRs for the same work. Don’t claim ABBA or KLD validation is complete unless the underlying run evidence is available, verifiable, and tied to the candidate and baseline revisions.
-- **No amends, no force-pushes.** Always make new commits.
-- **PR merges.** Use rebase and merge so commit messages keep their titles (prefer rebase and merge for larger commits; squash is fine for smaller commits).
-- **Don't push or publish anywhere** (GitHub, HF, any remote) without the user's approval.
-- **Don't write tools nobody asked for.**
+- 先查阅上游代码、文档和已有测试结果，优先复用现有实现。
+- 只做适配和优化 `sm_110` 所必需的改动。将架构差异限制在尽可能少的位置，保持其他架构的行为不变。
+- 在必要的改动中，充分利用 `sm_110` 和 Thor 硬件本身的特性，将 Thor 的硬件潜力发挥到极致。
+- 避免无关重构和批量格式化，不编写用户未要求的工具。
+
+## 同步上游
+
+- 在本地 `main` 分支执行 `git fetch upstream`，再执行 `git merge upstream/main`，保留下游提交。
+- 同步后运行 `git rev-list --left-right --count main...upstream/main`，确认结果为 `N 0`（`N > 0`），即本分支领先上游 `N` 个提交，落后 `0` 个提交。
+
+## 验证与提交
+
+- 在本机验证改动的正确性和性能，如实报告测试结果和异常情况。
+- 用新提交修正问题，禁止 `git commit --amend` 和强制推送。未经用户批准，不得推送或发布到任何远端。

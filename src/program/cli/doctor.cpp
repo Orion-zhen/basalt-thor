@@ -69,10 +69,13 @@ Finding check_gpus(const std::vector<DoctorCard>& cards, bool known, int build_c
     if (cards.empty())
         return {true, "no GPU is visible (CUDA_VISIBLE_DEVICES may hide them): Basalt needs a Blackwell GPU of compute "
                       "capability " + need};
-    if (!usable)
+    if (!usable) {
+        const char* target = build_cc == 110 ? "the integrated GPU of a Jetson Thor"
+                           : build_cc == 121 ? "the integrated GPU of a DGX Spark or RTX Spark"
+                                             : "an RTX 50-series or RTX PRO Blackwell card";
         return {true, "no Blackwell GPU of compute capability " + need + " is visible (found " + found +
-                          "): this build runs on " + (build_cc == 121 ? "the integrated GPU of a DGX Spark or RTX Spark"
-                                                                       : "an RTX 50-series or RTX PRO Blackwell card")};
+                          "): this build runs on " + target};
+    }
     return {false, found};
 }
 

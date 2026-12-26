@@ -1,13 +1,14 @@
 # Arm64 and the integrated Blackwell GPU
 
-Basalt builds for Arm64 with an integrated Blackwell GPU of compute capability 12.1: on Linux, the GB10 of the DGX Spark and the
-machines built on it; on Windows on Arm, the N1X of the RTX Spark laptops. A build is for one CPU architecture and one compute
-capability. x86-64 with 12.0 is the default and is described in [platforms](platforms.md).
+On Arm64, Basalt targets the integrated Blackwell GPU of the Jetson AGX Thor (11.0, Linux), DGX Spark (12.1, Linux)
+or RTX Spark (12.1, Windows). A build targets one CPU architecture and one compute capability. For x86-64 with 12.0,
+see [platforms](platforms.md).
 
 ## Building
 
-Each release carries a `linux-arm64` and a `windows-arm64` archive, both built for 12.1
-([release archives](platforms.md#release-archives)); to build from source:
+The upstream `linux-arm64` and `windows-arm64` [release archives](platforms.md#release-archives) target 12.1.
+For Jetson Thor, build from source with `-DCMAKE_CUDA_ARCHITECTURES=110` instead of `121` in the Linux command below.
+CMake selects `sm_110a` for the kernels that use fifth-generation Tensor Core instructions.
 
 Linux needs CUDA 13, GCC 13+, CMake 3.24+ and Ninja, as on x86.
 
@@ -21,8 +22,8 @@ ctest --test-dir build -L cpu -LE avx512 -j 8 --output-on-failure
 `-DBASALT_MODELS="inkling2;qwen4exp"` builds only the models named, which is much quicker for a first build; `all` builds every model.
 
 `CUDACXX` names the toolkit's own `nvcc`: the `nvcc` of a distribution's CUDA package can stop on an SVE declaration in
-`math-vector.h` from the system's glibc. CMake picks Arm64 from the machine and defaults the architecture to 121 there, so
-`-DCMAKE_CUDA_ARCHITECTURES=121` only says it. `-DCMAKE_CUDA_ARCHITECTURES=120` on an Arm64 host builds for a discrete card.
+`math-vector.h` from the system's glibc. On a fresh native Arm64 build, CMake defaults to `110` when it detects a single
+compute capability of 11.0, and to `121` otherwise. Use `-DCMAKE_CUDA_ARCHITECTURES=120` for a discrete card.
 A binary holds the code of one capability and refuses a card of another at start.
 
 The tests that need a GPU run on the machine as they do on x86. The AVX tests and benches of the x86 kernels are not built on Arm64.
@@ -104,7 +105,8 @@ number alone. It must round to a positive whole number of watts.
 
 ## Quality
 
-The GPU kernels are the discrete card's, compiled for 12.1, and give the same output as on that card. The NEON expert kernels sum in a different order from the AVX-512 ones, so CPU
+The 12.1 builds use the discrete card's GPU kernels. Thor uses `tcgen05.mma` for block-scaled products and ordinary FP8
+MMA for unit scales. The pack formats are unchanged. The NEON expert kernels sum in a different order from the AVX-512 ones, so CPU
 experts are not bit-identical to an x86 build. EXL3's NEON path follows the scalar EXL3 row accumulation order.
 
 ## Limits
@@ -113,6 +115,6 @@ experts are not bit-identical to an x86 build. EXL3's NEON path follows the scal
 - Windows on Arm: with the display off (Modern Standby) the driver moves the GPU's memory out to RAM and the page file, and a
   running engine stalls. While serving on an integrated GPU under Windows, Basalt holds a system and display wake request to
   prevent idle display sleep; closing the lid or sleeping the machine manually still interrupts serving.
-- The GPU kernels are the ones of the discrete card, compiled for 12.1; nothing is tuned for the integrated GPU's memory.
+- A 12.1 build does not run on Thor. For cross-compilation or a build without a visible Thor GPU, specify `-DCMAKE_CUDA_ARCHITECTURES=110`.
 - Output of the NEON kernels is not bit-identical to the x86 kernels: greedy tokens can differ from an x86 build of the same pack
   when experts run on the CPU.

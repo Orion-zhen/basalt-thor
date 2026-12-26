@@ -30,6 +30,9 @@
 #include "moe_fp4_gemm.cuh"
 #include "moe_fp4_batch.cuh"
 #include "moe_fp4_tma.cuh"
+#if BASALT_CUDA_CC == 110
+#include "moe_fp4_tcgen05.cuh"
+#endif
 
 namespace basalt::prefill::fp4 {
 
@@ -129,6 +132,12 @@ void gather_tails(const Product& p, size_t tail_off, float* dst, void* stream) {
     ck(cudaGetLastError(), "tails");
 }
 
+#if BASALT_CUDA_CC == 110
+template <bool GATHER, bool SWIGLU, bool FLAT = false, bool TWO = false> void launch(const GemmArgs& a, dim3 grid, cudaStream_t s) {
+    static_assert(GATHER == SWIGLU);
+    thor::launch<SWIGLU, FLAT, TWO>(a, grid, s);
+}
+#else
 // the shared-memory opt-in is per device and per kernel (a layer split runs these on several, from different threads)
 template <bool GATHER, bool SWIGLU, bool FLAT = false, bool TWO = false> void launch(const GemmArgs& a, dim3 grid, cudaStream_t s) {
     static std::atomic<bool> configured[64];
@@ -155,6 +164,7 @@ template <bool GATHER, bool SWIGLU> void launch256(const GemmArgs& a, dim3 grid,
     gemm_kernel_256<GATHER, SWIGLU><<<grid, kThreads, kSmem256, s>>>(a);
     ck(cudaGetLastError(), "gemm256");
 }
+#endif
 
 void run(const Product& p, void* stream) {
     if (p.base || p.blobs) {   // a layer's experts in one launch
@@ -177,15 +187,17 @@ void run(const Product& p, void* stream) {
         a.base = p.base; a.stride = p.stride; a.blobs = p.blobs; a.blk_off = p.blk_off; a.n = p.n; a.dst_ids = p.dst_ids;
         a.cg = p.gate_softcap; a.cu = p.up_softcap; a.swiglu_limit = p.swiglu_limit; a.gelu = p.gelu;
         const dim3 grid((unsigned) (p.w_rows / kRowsPerBlock), (unsigned) p.blocks, 1);
+#if BASALT_CUDA_CC != 110
+        if (wide) {
+            const dim3 grid256((unsigned) (p.w_rows / kRows256), (unsigned) p.blocks, 1);
+            if (p.swiglu) launch256<true, true>(a, grid256, (cudaStream_t) stream);
+            else launch256<false, false>(a, grid256, (cudaStream_t) stream);
+            return;
+        }
+#endif
         if (p.two) {
-            if (wide) {
-                const dim3 grid256((unsigned) (p.w_rows / kRows256), (unsigned) p.blocks, 1);
-                if (p.swiglu) launch256<true, true>(a, grid256, (cudaStream_t) stream);
-                else launch256<false, false>(a, grid256, (cudaStream_t) stream);
-            } else {
-                if (p.swiglu) launch<true, true, true, true>(a, grid, (cudaStream_t) stream);
-                else launch<false, false, true, true>(a, grid, (cudaStream_t) stream);
-            }
+            if (p.swiglu) launch<true, true, true, true>(a, grid, (cudaStream_t) stream);
+            else launch<false, false, true, true>(a, grid, (cudaStream_t) stream);
         } else if (p.swiglu) launch<true, true, true>(a, grid, (cudaStream_t) stream);
         else launch<false, false, true>(a, grid, (cudaStream_t) stream);
         return;
@@ -277,6 +289,7 @@ void run_batch_phase(const Batch& b, void* stream, int phase, float* amax_out, c
         ck(cudaGetLastError(), "quantize_bf16");
     };
 
+#if BASALT_CUDA_CC != 110
     if (tma_fits(kN, kFF)) {
         tma::Args a{};
         for (int j = 0; j < b.n; ++j) a.blob[j] = b.blob[j];
@@ -294,6 +307,7 @@ void run_batch_phase(const Batch& b, void* stream, int phase, float* amax_out, c
         tma::launch<false>(a, kN, b.down_off, b.total_rows, s);
         return;
     }
+#endif
 
     BatchGemmArgs gu{};
     for (int j = 0; j < b.n; ++j) gu.blob[j] = b.blob[j];
@@ -314,6 +328,9 @@ void run_batch_phase(const Batch& b, void* stream, int phase, float* amax_out, c
     dn.a4 = (const uint8_t*) b.a4h; dn.gs = b.gsh;
     dn.bounds = b.bounds; dn.tile_off = b.tile_off; dn.blk_off = b.blk_off;
     dn.dst = b.dm; dn.ld_dst = kN;
+#if BASALT_CUDA_CC == 110
+    if (tma_fits(kN, kFF)) dn.dst_bf16 = b.dm16;
+#endif
     launch_batch<false, false>(dn, dim3((unsigned) (kN / kRowsPerBlock), (unsigned) blocks, 1), s);
 }
 

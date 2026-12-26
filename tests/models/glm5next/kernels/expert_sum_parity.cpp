@@ -4,6 +4,7 @@
 // checked against the copy it stands in for: the plan words must be in the device buffer before the next launch reads
 // them.
 #include "models/glm5next/kernels/expert_sum.hpp"
+#include "basalt/core/cuda_cc.hpp"
 
 #include <cuda_runtime.h>
 
@@ -56,7 +57,7 @@ int main() {
     for (int d = 0; d < n_gpus; ++d) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) continue;
-        if (prop.major == 12) {
+        if (basalt::core::cuda_cc_is_ours(prop.major, prop.minor)) {
             if (cudaSetDevice(d) != cudaSuccess) continue;
             have_device = true;
             break;

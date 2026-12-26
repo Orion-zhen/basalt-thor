@@ -4,6 +4,7 @@
 // shared products q*g / k*g, the ascending dot(q,k), the fmaf update), so agreement is exact up to fmaf contraction.
 // Two steps in sequence, so a carry of the state into a second step is checked too. Random inputs from a fixed seed.
 #include "models/glm5next/kernels/kda.hpp"
+#include "basalt/core/cuda_cc.hpp"
 
 #include <cuda_runtime.h>
 
@@ -76,14 +77,14 @@ int main() {
     for (int d = 0; d < n_gpus; ++d) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) continue;
-        if (prop.major == 12) {
+        if (basalt::core::cuda_cc_is_ours(prop.major, prop.minor)) {
             if (cudaSetDevice(d) != cudaSuccess) continue;
             have_device = true;
             break;
         }
     }
     if (!have_device) {
-        std::printf("SKIP: no sm_120 device\n");
+        std::printf("SKIP: no %s device\n", basalt::core::cuda_cc_name().c_str());
         return 77;
     }
     // the model's geometry is 64 heads of 128x128 (the head and value dims are equal: ssm_conv1d_v is 8192 = 64*128).

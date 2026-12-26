@@ -45,6 +45,10 @@ int main() {
     }
     check(check_gpus({b5090}, true, 121).problem, "a 12.1 build refuses a 12.0 card");
     check(!check_gpus({spark}, true, 121).problem, "a 12.1 build takes the GB10");
+    const DoctorCard thor{0, "NVIDIA Thor", 11, 0};
+    check(!check_gpus({thor}, true, 110).problem, "an 11.0 build takes Thor");
+    check(check_gpus({thor}, true, 121).problem, "a 12.1 build refuses Thor");
+    check(has(check_gpus({spark}, true, 110).text, "Thor"), "an 11.0 build names Thor when it sees a GB10");
     {
         const Finding f = check_gpus({}, true, 120);
         check(f.problem && has(f.text, "no GPU is visible"), "no card visible: a problem");

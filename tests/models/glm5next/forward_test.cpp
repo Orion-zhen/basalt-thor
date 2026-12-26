@@ -18,6 +18,7 @@
 #include "models/glm5next/prefill_plan.hpp"
 #include "models/glm5next/prompt_moe.hpp"
 #include "models/glm5next/session.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/core/loader.hpp"
@@ -72,7 +73,7 @@ bool have_sm120() {
     for (int d = 0; d < n; ++d) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) continue;
-        if (prop.major == 12 && cudaSetDevice(d) == cudaSuccess) return true;
+        if (basalt::core::cuda_cc_is_ours(prop.major, prop.minor) && cudaSetDevice(d) == cudaSuccess) return true;
     }
     return false;
 }
@@ -97,7 +98,7 @@ int main() {
         return 0;
     }
     if (!have_sm120()) {
-        std::printf("SKIP: no sm_120 device\n");
+        std::printf("SKIP: no %s device\n", basalt::core::cuda_cc_name().c_str());
         return 77;
     }
 

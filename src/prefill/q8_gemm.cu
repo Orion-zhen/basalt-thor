@@ -1,7 +1,7 @@
 // src/prefill/q8_gemm.cu - see include/basalt/prefill/q8_gemm.hpp.
 // Blackwell TMA + int8 tensor-core GEMM for block-32 Q8_0 matrices in planes:
 // - Large shapes (from 1024 tokens and K 512, 128x128 tiles that fill the SMs' rounds): a persistent CTA an SM over
-//   128x128 tiles, a producer warp and 8 consumer warps through a 5-stage TMA + mbarrier ring of 64 K values a stage
+//   128x128 tiles, a producer warp and 8 or 16 consumer warps through a 5-stage TMA + mbarrier ring of 64 K values a stage
 //   (persist_stage).
 // - Smaller / narrower shapes: 2-CTA/SM warp-specialized 64x64 TMA kernel (35 KiB SMEM, ldmatrix.x4 A & B, 0 spills).
 // - Quantizer: vectorized 128-element warp quantizer (4 blocks of 32 floats per warp via float4/char4).
@@ -284,15 +284,16 @@ void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
 // The large shapes: a persistent CTA an SM, looping over 128 x 128 output tiles (the token tiles of eight row tiles at
 // a time). One producer warp streams 64-byte-swizzled TMA tiles of 64 K values (two Q8_0 blocks) of the activations and
 // the weights through a PST-deep mbarrier ring and copies each stage's block scales beside them as fp32, laid out so a
-// consumer lane reads its tokens' and its rows' scales of a block in four 16-byte loads. Eight consumer warps (2 token
-// x 4 row warps, a 64 x 32 tile each) meet only the ring, never each other. A block's mma starts its int32 sums from
+// consumer lane reads its tokens' and its rows' scales in 16-byte loads. With 16 consumers, two warps split each
+// 64 x 32 tile to keep more warps ready while scaling. A block's mma starts its int32 sums from
 // kMmaBias (1.5 * 2^23), so a sum c lands in a float's mantissa and one FADD takes (float) c out exactly (|c| < 2^22: a
 // block is at most 32 x 128 x 128). Every output still takes acc = fmaf((float) c, da * db, acc) block by block in K
 // order from 0, as the 64 x 64 kernel does: the same bits wherever the tile lies. The scaling is several FP32
 // instructions an mma, so a row of mmas waits for the scaling three rows back (Args::zero): the tensor pipe runs while
 // the warp scales the rows before.
 constexpr int PBK = 64, PST = 5, PBT = 128, PBR = 128;
-constexpr int PWT = 2, PWR = 4, P_THREADS = PWT * PWR * 32 + 32;   // 2 x 4 consumer warps and the producer warp
+constexpr int PWT = 2, PWR = BASALT_CUDA_CC == 110 ? 8 : 4;
+constexpr int P_THREADS = PWT * PWR * 32 + 32;   // consumer warps and the producer warp
 constexpr int P_ACT = PBT * PBK, P_WGT = PBR * PBK;
 constexpr int P_STAGE = P_ACT + P_WGT + 2 * (PBT + PBR) * (int) sizeof(float);   // codes, then two blocks' scales
 constexpr int P_SMEM = PST * P_STAGE + 2 * PST * 8;

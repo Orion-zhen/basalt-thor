@@ -3,6 +3,7 @@
 // ascending warp sum, and the bounded sigmoid decay. Any remaining difference is CUDA libm vs host libm ULP noise,
 // checked to be tiny. One token, 4 heads of 128 channels (the model's head geometry).
 #include "models/glm5next/kernels/kda_front.hpp"
+#include "basalt/core/cuda_cc.hpp"
 
 #include <cuda_runtime.h>
 
@@ -63,10 +64,10 @@ int main() {
     for (int d = 0; d < n_gpus; ++d) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) continue;
-        if (prop.major == 12 && cudaSetDevice(d) == cudaSuccess) { have = true; break; }
+        if (basalt::core::cuda_cc_is_ours(prop.major, prop.minor) && cudaSetDevice(d) == cudaSuccess) { have = true; break; }
     }
     if (!have) {
-        std::printf("SKIP: no sm_120 device\n");
+        std::printf("SKIP: no %s device\n", basalt::core::cuda_cc_name().c_str());
         return 77;
     }
 

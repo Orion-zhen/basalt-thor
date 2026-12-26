@@ -330,9 +330,9 @@ int main(int argc, char** argv) {
         products(a, d, dbounds, bounds[3] - row0, dxa, tokens, dsrc, dhf, dha, rows_total, dm2);
         products(b, d, dbounds + 3, bounds[n] - bounds[3], dxa, tokens, dsrc, dhf, dha, rows_total, dm2);
         ck(cudaDeviceSynchronize(), "split");
-        std::vector<float> dmb((size_t) rows_total * H);
-        ck(cudaMemcpy(dmb.data(), dm2, dmb.size() * 4, cudaMemcpyDeviceToHost), "dm2");
-        const bool same = !std::memcmp(&dm[(size_t) row0 * H], &dmb[(size_t) row0 * H], (size_t) rows * H * 4);
+        std::vector<float> dmb((size_t) rows * H);
+        ck(cudaMemcpy(dmb.data(), dm2 + (size_t) row0 * H, dmb.size() * 4, cudaMemcpyDeviceToHost), "dm2");
+        const bool same = !std::memcmp(&dm[(size_t) row0 * H], dmb.data(), dmb.size() * 4);
         std::printf("  two batches (3 + 2) vs one: Dm rows %s\n", same ? "bitwise equal" : "DIFFER");
         fails += !same;
         cudaFree(dm2);

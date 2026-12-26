@@ -1,5 +1,6 @@
 // tests/kernels/q8_gemm_long_test.cpp - prefill::q8 at long prompt chunks: frozen output hashes, a sampled CPU
 // reference, chunk, segment and route invariance, the edge cases of the large-shape route; --bench for the microbench.
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
 
 #include <cuda_bf16.h>
@@ -409,8 +410,8 @@ void run_bench() {
 
 int main(int argc, char** argv) {
     cudaDeviceProp prop{};
-    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess || prop.major < 12) {
-        std::printf("SKIP: requires Blackwell (sm_120+)\n");
+    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess || !basalt::core::cuda_cc_is_ours(prop.major, prop.minor)) {
+        std::printf("SKIP: requires %s\n", basalt::core::cuda_cc_name().c_str());
         return 77;
     }
     std::printf("GPU: %s (sm_%d%d, %d SMs)\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount);

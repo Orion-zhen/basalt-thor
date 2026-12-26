@@ -381,7 +381,7 @@ ErrorNameFn error_name_fn() {
 bool fits(int n_embd, int ff) { return n_embd % kStep == 0 && ff % kStep == 0 && ff % 64 == 0 && n_embd % 128 == 0; }
 
 // One product of the batch: the weight matrix at blob + w_off of map_rows rows of k values
-template <bool GATE> void launch(const Args& a, int map_rows, size_t w_off, int64_t total_rows, cudaStream_t s) {
+template <bool GATE> const Maps& encode_maps(const uint8_t* const* blob, int n, int k, int map_rows, size_t w_off) {
     using S = Shape<GATE>;
     const EncodeFn f = encode_fn();
     if (f == nullptr) {
@@ -389,13 +389,13 @@ template <bool GATE> void launch(const Args& a, int map_rows, size_t w_off, int6
         core::end_engine(1);
     }
     static thread_local Maps maps;
-    const uint64_t row_bytes = (uint64_t) a.k / 64 * 36;
-    for (int j = 0; j < a.n; ++j) {
-        if (a.blob[j] == nullptr) {
+    const uint64_t row_bytes = (uint64_t) k / 64 * 36;
+    for (int j = 0; j < n; ++j) {
+        if (blob[j] == nullptr) {
             basalt::log::error("basalt", "prefill fp4: an expert blob is null");
             core::end_engine(1);
         }
-        const uint8_t* base = a.blob[j] + w_off;
+        const uint8_t* base = blob[j] + w_off;
         if (((uintptr_t) base & 15u) != 0) {
             basalt::log::error("basalt", "prefill fp4: an expert matrix is not 16-byte aligned");
             core::end_engine(1);
@@ -415,6 +415,12 @@ template <bool GATE> void launch(const Args& a, int map_rows, size_t w_off, int6
             core::end_engine(1);
         }
     }
+    return maps;
+}
+
+template <bool GATE> void launch(const Args& a, int map_rows, size_t w_off, int64_t total_rows, cudaStream_t s) {
+    using S = Shape<GATE>;
+    const Maps& maps = encode_maps<GATE>(a.blob, a.n, a.k, map_rows, w_off);
     static std::atomic<int> sms[64];
     int dev = 0;
     ck(cudaGetDevice(&dev), "device");

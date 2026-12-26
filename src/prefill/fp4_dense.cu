@@ -3,6 +3,7 @@
 // src/ops/common/mbarrier.cuh, mma.cuh): TMA loads into a mbarrier full/empty pipeline, a producer warpgroup beside
 // eight consumer warps (setmaxnreg), the block-scaled m16n8k64 MMA, 128 weight rows x 128 or 256 tokens x K 128 per stage,
 // token tiles walking fastest so the CTAs that run together share a weight tile.
+// With tcgen05 one thread issues 128 x 128 x 64 MMAs. The consumers pack scales and drain TMEM for the same epilogues.
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES.
 //
 // BF16 outputs (SwiGLU's H, the down product's residual add) leave through shared memory: once the K loop is over, the
@@ -14,6 +15,9 @@
 #include "basalt/prefill/fp4_dense.hpp"
 
 #include "basalt/kernels/silu.cuh"
+#if BASALT_CUDA_CC == 110
+#include "basalt/kernels/tcgen05.cuh"
+#endif
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -33,11 +37,23 @@
 namespace basalt::prefill::fp4_dense {
 namespace {
 
-constexpr int kBT = 256;                  // tokens per packed scale tile and full block
+constexpr int kBT = 256;                  // tokens per packed scale tile
 constexpr int kBR = 128;                  // weight rows per block (SwiGLU: 64 gate rows and the same 64 up rows)
+#if BASALT_CUDA_CC == 110
+namespace tc05 = kernels::tc05;
+constexpr int kBlockTokens = 128;         // one 128 x 128 TMEM accumulator per CTA
+constexpr int kStages = 2;
+constexpr int kProducerThreads = 32;
+constexpr int kMinBlocks = 2;            // two 256-column TMEM allocations fit on one SM
+using Stage = tc05::State;
+#else
+constexpr int kBlockTokens = kBT;
 constexpr int kStages = 3;
-constexpr int kConsumerWarps = 8;         // 4 token quarters x 2 row halves
 constexpr int kProducerThreads = 128;     // one warpgroup, so setmaxnreg can move registers to the consumers
+constexpr int kMinBlocks = 1;
+struct Stage { uint64_t done; };
+#endif
+constexpr int kConsumerWarps = 8;         // 4 token quarters x 2 row halves
 constexpr int kThreads = kConsumerWarps * 32 + kProducerThreads;
 constexpr int kWarpRows = kBR / 2;
 constexpr int kMmaRows = kWarpRows / 8;
@@ -102,6 +118,7 @@ __device__ __forceinline__ void cp16z(void* dst, const void* src, int n) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(smem_addr(dst)), "l"(src), "r"(n) : "memory");
 }
 
+#if BASALT_CUDA_CC != 110
 __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned addr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
@@ -117,6 +134,7 @@ __device__ __forceinline__ void mma_fp4(float* c, const unsigned* a, unsigned b0
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"(kId), "h"(kId),
                    "r"(sfb), "h"(kId), "h"(kId));
 }
+#endif
 
 // A tensor map as a kernel argument: the descriptor type is aligned more strictly than the hardware needs on newer
 // toolkits and a by-value argument with that alignment is not representable on every host compiler, so the argument
@@ -148,37 +166,92 @@ struct Params {
 static_assert(offsetof(Params, a_codes) % 64 == 0 && sizeof(TmaDesc) % 64 == 0, "descriptors sit on the map boundary");
 
 struct alignas(128) Shared {
-    alignas(128) uint8_t a_codes[kStages][kBT * 64];
+    alignas(128) uint8_t a_codes[kStages][kBlockTokens * 64];
     alignas(128) uint8_t b_codes[kStages][kBR * 64];
-    alignas(16) uint32_t a_scale4[kScaleSlots][kBT * 4];
+    alignas(16) uint32_t a_scale4[kScaleSlots][kBlockTokens * 4];
     alignas(16) uint8_t b_scales[kStages][2][kBR * kK64 * 4];
     alignas(8) uint64_t full[kStages];
-    alignas(8) uint64_t empty[kStages];
+    Stage empty[kStages];   // With tcgen05 only empty[0] owns TMEM.
     alignas(8) uint64_t tile_in;    // a BF16 output: the tile is the consumers' (an Add's residual is in it)
     alignas(8) uint64_t tile_out;   // a BF16 output: every consumer warp has written its part of the tile
-    alignas(16) float gs[kBT];      // a BF16 output: the tile's token scales (zero past the call's tokens)
+    alignas(16) float gs[kBlockTokens];   // a BF16 output: the tile's token scales (zero past the call's tokens)
+#if BASALT_CUDA_CC == 110
+    alignas(16) uint32_t sfa[kStages][kK64][kBlockTokens], sfb[kStages][kK64][kBR];
+    alignas(16) float accum[kBlockTokens * kBR];   // separate from the BF16 tile, which may already be loading
+#endif
 };
 constexpr int kSmem = (int) sizeof(Shared);
+#if BASALT_CUDA_CC == 110
+static_assert(kSmem <= 232448 / kMinBlocks, "two TMEM blocks' shared memory");
+#else
 static_assert(kSmem <= 99 * 1024, "one block's shared memory");
+#endif
 // A block's BF16 output tile takes the code stages' memory once the K loop is over: slabs of kSlabRows rows (128 bytes
 // a token).
 constexpr int kSlabRows = 64;
 constexpr int kFetchStages = 12;   // stages before the K loop's end an Add asks for its residual lines
 static_assert(offsetof(Shared, a_codes) == 0 && offsetof(Shared, b_codes) == sizeof(Shared::a_codes), "the code stages are one run");
-static_assert(kBT * kBR * 2 <= (int) (sizeof(Shared::a_codes) + sizeof(Shared::b_codes)), "the output tile fits the code stages");
+static_assert(kBlockTokens * kBR * 2 <= (int) (sizeof(Shared::a_codes) + sizeof(Shared::b_codes)), "the output tile fits the code stages");
 static_assert(kWarpRows == kSlabRows && kMmaRows == 8, "a warp's rows are one slab, its fragments the slab's 16-byte pieces");
 
+#if BASALT_CUDA_CC == 110
+// The producer can be waiting for an empty stage or for the BF16 tile. Only the eight consumers rendezvous here.
+__device__ __forceinline__ void sync_consumers() {
+    asm volatile("barrier.cta.sync 1, %0;" :: "n"(kConsumerWarps * 32) : "memory");
+}
+
+template <bool SWIGLU>
+__device__ __forceinline__ void tc_product(Shared& sh, int ct, int row_begin, int ktiles) {
+    static_assert(kConsumerWarps * 32 == kK64 * 128);
+    const int step = ct / 128, row = ct % 128;
+    const int index = tc05::scale_index(row);
+    const unsigned d = sh.empty[0].base;
+#pragma unroll 1
+    for (int kt = 0; kt < ktiles; ++kt) {
+        const int stage = kt % kStages;
+        mbar_wait(&sh.full[stage], (kt / kStages) & 1u);
+        // Each thread packs one K=64 scale word. Plain weights already have the tcgen05 layout.
+        sh.sfa[stage][step][index] = sh.a_scale4[(kt / 2) % kScaleSlots][row * 4 + (kt & 1) * kK64 + step];
+        if constexpr (SWIGLU) {
+            // The code tile concatenates 64 gate and 64 up rows. Both scale maps load the enclosing 128 rows.
+            const auto* scales = reinterpret_cast<const uint32_t*>(sh.b_scales[stage][row / 64]);
+            sh.sfb[stage][step][index] = scales[step * kBR + tc05::scale_index((row_begin & 127) + row % 64)];
+        }
+        fence_reads_before_refill();
+        sync_consumers();
+        if (ct == 0) {
+            asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+#pragma unroll
+            for (int k = 0; k < kK64; ++k) {
+                const void* sb = sh.b_scales[stage][0] + k * kBR * 4;
+                if constexpr (SWIGLU) sb = sh.sfb[stage][k];
+                tc05::nvfp4(d, sh.a_codes[stage] + k * 32, sh.b_codes[stage] + k * 32, sh.sfa[stage][k], sb, kt != 0 || k != 0);
+            }
+            // The next stage can pack its scales while these MMAs still read the current stage.
+            tc05::commit(sh.empty[stage].done);
+        }
+    }
+    // K is a multiple of 256, so the two stages finish on the same phase.
+    static_assert(kStages == 2);
+#pragma unroll
+    for (int s = 0; s < kStages; ++s) tc05::wait(sh.empty[s], (ktiles / kStages - 1) & 1u);
+    tc05::drain(d, sh.accum, ct);
+    sync_consumers();
+    if (ct < 32) tc05::release(sh.empty[0]);
+}
+#else
 template <int N, class F> __device__ __forceinline__ void with_live(int live, F&& f) {
     if (live >= N) f(std::integral_constant<int, N>{});
     else if constexpr (N > 1) with_live<N - 1>(live, f);
 }
+#endif
 
 // SWIGLU: a block's 128 rows are 64 gate rows and the same 64 up rows (two descriptor sets, each warp holds the gate and
 // the up product of the same outputs), and the output is silu(s_gate g) (s_up u).  ADD: dst += the product.
 // BF: the plain product's dst is BF16, rounded once (Add widens it, adds in fp32 and rounds once).  F32: SwiGLU's output
 // is FP32 (dst), stored from the accumulators as the plain product's is.
 template <int BT, bool SWIGLU, bool ADD, bool BF, bool F32>
-__global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Params p) {
+__global__ __launch_bounds__(kThreads, kMinBlocks) void kernel(const __grid_constant__ Params p) {
     constexpr int kWarpTokens = BT / 4, kMmaTokens = kWarpTokens / 16;
     constexpr int kSlabBytes = BT * kSlabRows * 2;
     constexpr int branches = SWIGLU ? 2 : 1;
@@ -201,7 +274,7 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
     // token tiles fastest: the CTAs that run together share one weight tile, so the matrix is read about once
     const int tok_tile = (int) blockIdx.x % p.tok_tiles;
     const int row_begin = ((int) blockIdx.x / p.tok_tiles) * loaded_rows;
-    const int token_begin = tok_tile * kBT;
+    const int token_begin = tok_tile * kBlockTokens;
     const int K = p.K;
     const int ktiles = K / 128;
 
@@ -209,23 +282,35 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
 #pragma unroll
         for (int s = 0; s < kStages; ++s) {
             mbar_init(&sh.full[s], 1);
-            mbar_init(&sh.empty[s], kConsumerWarps);
+#if BASALT_CUDA_CC == 110
+            if (s != 0) mbar_init(&sh.empty[s].done, 1);   // allocate initializes stage zero
+#else
+            mbar_init(&sh.empty[s].done, kConsumerWarps);
+#endif
         }
         mbar_init(&sh.tile_in, 1);
         mbar_init(&sh.tile_out, kConsumerWarps);
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
+#if BASALT_CUDA_CC == 110
+    if (threadIdx.x < 32) tc05::allocate(sh.empty[0]);
+#endif
     __syncthreads();
 
+#if BASALT_CUDA_CC == 110
+    if (threadIdx.x >= kConsumerWarps * 32) {   // leave two aligned warpgroups for the TMEM loads
+#else
     if (threadIdx.x < kProducerThreads) {
         asm volatile("setmaxnreg.dec.sync.aligned.u32 40;" ::: "memory");
         if (threadIdx.x >= 32) return;
+#endif
         // the producer warp: every lane keeps the ring's pace (so the lanes can each do a share of the copies and
         // prefetches below), the first lane issues the tensor copies
-        const bool lead = threadIdx.x == 0;
+        const int lane = threadIdx.x & 31;
+        const bool lead = lane == 0;
         const auto issue = [&](int kt) {
             const int stage = kt % kStages;
-            mbar_wait(&sh.empty[stage], 1u ^ ((kt / kStages) & 1u));
+            mbar_wait(&sh.empty[stage].done, 1u ^ ((kt / kStages) & 1u));
             if (lead) {
                 constexpr uint32_t kScaleBytes = BT * 16;
                 constexpr uint32_t kTx = BT * 64 + kBR * 64 + kScaleBytes + branches * kBR * kK64 * 4;
@@ -238,8 +323,9 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                     tma_load_2d(sh.b_codes[stage] + b * loaded_rows * 64, b_codes_map[b], kt * 64, row_begin,
                                 &sh.full[stage]);
                 if (load_scales) {
-                    const int scale_tile = tok_tile * (K / 256) + kt / 2;
-                    tma_load_2d(sh.a_scale4[(kt / 2) % kScaleSlots], a_scales_map, 0, scale_tile * 16, &sh.full[stage]);
+                    const int scale_tile = (token_begin / kBT) * (K / 256) + kt / 2;
+                    const int scale_row = scale_tile * 16 + (token_begin % kBT) / 16;
+                    tma_load_2d(sh.a_scale4[(kt / 2) % kScaleSlots], a_scales_map, 0, scale_row, &sh.full[stage]);
                 }
 #pragma unroll
                 for (int b = 0; b < branches; ++b) {
@@ -254,7 +340,7 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
         if constexpr (staged) {   // the tile's token scales, 16-byte pieces, while the first stages come in
 #pragma unroll
             for (int i = 0; i < BT / 4 / 32; ++i) {
-                const int c = (int) threadIdx.x + i * 32;
+                const int c = lane + i * 32;
                 const int t = token_begin + c * 4;
                 cp16z(sh.gs + c * 4, p.gs + t, min(max(p.tokens - t, 0), 4) * 4);
             }
@@ -267,10 +353,10 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
         for (int kt = first; kt < ktiles; ++kt) {
             issue(kt);
             if constexpr (ADD && BF) {
-                if (kt == fetch_at) {   // the residual tile's lines (8 tokens x 2 lines a lane) toward the last level cache
+                if (kt == fetch_at) {   // the residual tile's lines (two lines per token) toward the last level cache
 #pragma unroll
-                    for (int i = 0; i < 16; ++i) {
-                        const int t = token_begin + (int) threadIdx.x * 8 + (i >> 1);
+                    for (int i = 0; i < 2 * kBlockTokens / 32; ++i) {
+                        const int t = token_begin + lane * (kBlockTokens / 32) + (i >> 1);
                         if (t < p.tokens)
                             asm volatile("prefetch.global.L2 [%0];" ::"l"(reinterpret_cast<const __nv_bfloat16*>(p.dst) + (int64_t) t * p.ld + row_begin + (i & 1) * 64) : "memory");
                     }
@@ -280,7 +366,7 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
         if constexpr (staged) {
             // the stages are the consumers' until every warp has left the last one; then the code stages' memory is the
             // output tile: an Add's residual comes in first, the consumers write it, and it goes out
-            for (int kt = ktiles; kt < ktiles + kStages; ++kt) mbar_wait(&sh.empty[kt % kStages], 1u ^ ((kt / kStages) & 1u));
+            for (int kt = ktiles; kt < ktiles + kStages; ++kt) mbar_wait(&sh.empty[kt % kStages].done, 1u ^ ((kt / kStages) & 1u));
             if (lead) {
                 if constexpr (ADD) {
                     mbar_expect_tx(&sh.tile_in, slabs * kSlabBytes);
@@ -301,11 +387,38 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
         return;
     }
 
+#if BASALT_CUDA_CC == 110
+    const int ct = (int) threadIdx.x;
+#else
     asm volatile("setmaxnreg.inc.sync.aligned.u32 232;" ::: "memory");
     const int ct = (int) threadIdx.x - kProducerThreads;
+#endif
     const int lane = ct & 31, warp = ct >> 5;
     const int warp_m = warp >> 1, warp_n = warp & 1;   // token quarter, row half
 
+    // A first half with no second CTA also owns the padding of its 256-token scale tile.
+    const auto store_scale = [&](int t, int b, uint8_t value) {
+        const int64_t tile = (int64_t) (t / kBT) * (p.q_cols / 256) + b / 16;
+        uint8_t* dst = p.q_scales + tile * kScaleTileBytes + (t % kBT) * 16 + (b & 15);
+        *dst = value;
+        if constexpr (BT == kBT / 2)
+            if (kBlockTokens == kBT || ((tok_tile & 1) == 0 && tok_tile + 1 == p.tok_tiles)) dst[BT * 16] = 0;
+    };
+    float acc[kMmaTokens][kMmaRows][4] = {};
+#if BASALT_CUDA_CC == 110
+    static_assert(BT == 128);
+    tc_product<SWIGLU>(sh, ct, row_begin, ktiles);
+#pragma unroll
+    for (int mm = 0; mm < kMmaTokens; ++mm) {
+        const int row = warp_m * kWarpTokens + mm * 16 + (lane >> 2);
+#pragma unroll
+        for (int mn = 0; mn < kMmaRows; ++mn) {
+            constexpr int per_branch = kMmaRows / branches;
+            const int col = (mn / per_branch) * loaded_rows + warp_n * (kWarpRows / branches) + (mn % per_branch) * 8;
+            tc05::fragment(acc[mm][mn], sh.accum, row, col + 2 * (lane & 3));
+        }
+    }
+#else
     const int a_matrix = lane >> 3;
     const int a_row_offset = (lane & 7) + ((a_matrix & 1) << 3);
     const int a_column_byte = (a_matrix >> 1) * 16;
@@ -316,7 +429,6 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
     const int sfa_row = ((lane & 1) << 3) | (lane >> 2);
     const int sfb_row = lane >> 2;
 
-    float acc[kMmaTokens][kMmaRows][4] = {};
     // `live` of this warp's 16-token fragments hold tokens of the call: the others run no MMA, their sums are never
     // stored, and every stored output keeps its own K order
     const auto consume = [&](const auto live) {
@@ -362,16 +474,8 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
             }
             fence_reads_before_refill();
             __syncwarp();
-            if (lane == 0) mbar_arrive(&sh.empty[stage]);
+            if (lane == 0) mbar_arrive(&sh.empty[stage].done);
         }
-    };
-    // A short block owns the first half of the only scale tile. The unused half is zero in
-    // quantize_static's packed layout too. Each writer owns both bytes.
-    const auto store_scale = [&](int t, int b, uint8_t value) {
-        const int64_t tile = (int64_t) (t / kBT) * (p.q_cols / 256) + b / 16;
-        uint8_t* dst = p.q_scales + tile * kScaleTileBytes + (t % kBT) * 16 + (b & 15);
-        *dst = value;
-        if constexpr (BT == kBT / 2) dst[BT * 16] = 0;
     };
     const int live_fragments = (p.tokens - token_begin - warp_m * kWarpTokens + 15) / 16;
     if (live_fragments > 0) {
@@ -383,7 +487,7 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
             mbar_wait(&sh.full[stage], (kt / kStages) & 1u);
             fence_reads_before_refill();
             __syncwarp();
-            if (lane == 0) mbar_arrive(&sh.empty[stage]);
+            if (lane == 0) mbar_arrive(&sh.empty[stage].done);
         }
         if constexpr (staged)
             if (lane == 0) mbar_arrive(&sh.tile_out);   // it writes nothing into the tile
@@ -395,6 +499,7 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                 }
         return;
     }
+#endif
 
     // The epilogue straight from the accumulators: thread (lane) holds tokens lane / 4 and lane / 4 + 8 of each 16-token
     // fragment, weight rows 2 * (lane & 3) and +1 of each 8-row fragment.  The scale is a rounded multiply, and the
@@ -758,7 +863,7 @@ void launch_tile(Params p, const void* w0, const void* w1, int64_t rows, int64_t
     }
     p.K = (int) K;
     p.tokens = (int) tokens;
-    p.tok_tiles = (int) ((tokens + kBT - 1) / kBT);
+    p.tok_tiles = (int) ((tokens + kBlockTokens - 1) / kBlockTokens);
     const int64_t row_tiles = rows / loaded_rows;
     kernel<BT, SWIGLU, ADD, BF, F32><<<(unsigned) (row_tiles * p.tok_tiles), kThreads, kSmem, s>>>(p);
     ck(cudaGetLastError(), "product");
@@ -772,7 +877,7 @@ void launch(Params p, const void* w0, const void* w1, int64_t rows, int64_t K, c
     if (tokens <= kBT / 2)
         return launch_tile<kBT / 2, SWIGLU, ADD, BF, F32>(p, w0, w1, rows, K, act, tokens, s);
 #endif
-    launch_tile<kBT, SWIGLU, ADD, BF, F32>(p, w0, w1, rows, K, act, tokens, s);
+    launch_tile<kBlockTokens, SWIGLU, ADD, BF, F32>(p, w0, w1, rows, K, act, tokens, s);
 }
 
 // `bf16`: the output rows are BF16, written by tensor stores (16-byte aligned, a multiple of 16 bytes apart).

@@ -1,10 +1,11 @@
-// src/models/mistral5/kernels/sdsa_attend_tc.cuh - SM120 native m16n8k32 Tensor Core whole-row sparse attention
+// src/models/mistral5/kernels/sdsa_attend_tc.cuh - native m16n8k32 Tensor Core whole-row sparse attention
 // (KvFmt::Int8 s8/u8 and KvFmt::Fp8 e4m3) using K32 K/V ping-pong cp.async.cg staging (~24 KiB SMEM, 4 CTAs/SM for H=8),
 // V overlapped across both QK^T and softmax, 2-term residual Q and P splits (zero extra K/V reads or P max reductions),
 // half-warp parallel softmax, and in-register 4x4 warp V transpose.
 #pragma once
 
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/kernels/fp8_tma/common.cuh"
 
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -86,15 +87,21 @@ __device__ __forceinline__ void tc_mma_u8s8(int32_t (&c)[4], const uint32_t (&a)
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+// The small-row and whole-row kernels must agree on who handles rows with more than 64 keys.
+template <KvFmt F>
+constexpr bool kAttendRowsTc = F == KvFmt::Int8 || F == KvFmt::Fp8;
+
 __device__ __forceinline__ void tc_mma_e4m3(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if BASALT_CUDA_CC == 110
+    basalt::kernels::fp8_tma::mma_fp8_e4m3(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b0, b1);
+#else
     asm volatile(
         "mma.sync.aligned.kind::f8f6f4.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
 #endif
+}
 
 // 16-byte-chunk XOR swizzle keeps cp.async.16 aligned and eliminates bank conflicts on QK^T LDS.U32 loads.
 __device__ __forceinline__ int tc_swz(int k, int col) { return col ^ ((k & 7) << 4); }
@@ -315,7 +322,6 @@ __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, flo
                     sm.s[grp][g + 8][kk + 1] = ((float) acc_hi[3] * qs_hi1 + (float) acc_lo[3] * qs_lo1) * ks_1;
                 }
             } else {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
                 float acc_hi[4] = {}, acc_lo[4] = {};
 #pragma unroll
                 for (int ks = 0; ks < 4; ++ks) {
@@ -346,7 +352,6 @@ __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, flo
                     sm.s[grp][g + 8][kk] = (acc_hi[2] * qs_hi1 + acc_lo[2] * qs_lo1) * ks_0;
                     sm.s[grp][g + 8][kk + 1] = (acc_hi[3] * qs_hi1 + acc_lo[3] * qs_lo1) * ks_1;
                 }
-#endif
             }
         }
         __syncthreads();   // sm.s ready; all warps done reading sm.k (V[t0] still in flight)
@@ -448,7 +453,6 @@ __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, flo
                         o[j][3] += ((float) acc_hi[3] + (float) acc_lo[3] * kPLoScale) * ps1;
                     }
                 } else {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
                     float acc_hi[4] = {}, acc_lo[4] = {};
                     tc_mma_e4m3(acc_hi, ph, b0, b1);
                     tc_mma_e4m3(acc_lo, pl, b0, b1);
@@ -458,7 +462,6 @@ __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, flo
                         o[j][2] += (acc_hi[2] + acc_lo[2] * kPLoScale) * ps1;
                         o[j][3] += (acc_hi[3] + acc_lo[3] * kPLoScale) * ps1;
                     }
-#endif
                 }
             }
         }
@@ -571,7 +574,6 @@ __device__ void attend_rows_tc_h8_sel_stage(const float* __restrict__ q, int64_t
                 sm.s[grp][g][kk] = ((float) acc_hi[0] * qs_hi0 + (float) acc_lo[0] * qs_lo0) * ks_0;
                 sm.s[grp][g][kk + 1] = ((float) acc_hi[1] * qs_hi0 + (float) acc_lo[1] * qs_lo0) * ks_1;
             } else {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
                 float acc_hi[4] = {}, acc_lo[4] = {};
 #pragma unroll
                 for (int ks = 0; ks < 4; ++ks) {
@@ -588,7 +590,6 @@ __device__ void attend_rows_tc_h8_sel_stage(const float* __restrict__ q, int64_t
                 }
                 sm.s[grp][g][kk] = (acc_hi[0] * qs_hi0 + acc_lo[0] * qs_lo0) * ks_0;
                 sm.s[grp][g][kk + 1] = (acc_hi[1] * qs_hi0 + acc_lo[1] * qs_lo0) * ks_1;
-#endif
             }
         }
         __syncthreads();
@@ -660,13 +661,11 @@ __device__ void attend_rows_tc_h8_sel_stage(const float* __restrict__ q, int64_t
                     o[j][0] += ((float) acc_hi[0] + (float) acc_lo[0] * kPLoScale) * ps0;
                     o[j][1] += ((float) acc_hi[1] + (float) acc_lo[1] * kPLoScale) * ps0;
                 } else {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
                     float acc_hi[4] = {}, acc_lo[4] = {};
                     tc_mma_e4m3(acc_hi, ph, b0, b1);
                     tc_mma_e4m3(acc_lo, pl, b0, b1);
                     o[j][0] += (acc_hi[0] + acc_lo[0] * kPLoScale) * ps0;
                     o[j][1] += (acc_hi[1] + acc_lo[1] * kPLoScale) * ps0;
-#endif
                 }
             }
         }
@@ -689,11 +688,7 @@ __global__ void __launch_bounds__(kTcThreads, 3) attend_rows_tc_kernel(
     extern __shared__ __align__(16) uint8_t dyn_smem[];
     const int32_t n = pos[r0 + (int) blockIdx.x] + 1;
     const int32_t nk = n > top_k ? top_k : n;
-    if constexpr (F == KvFmt::Int8
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-                  || F == KvFmt::Fp8
-#endif
-    ) {
+    if constexpr (kAttendRowsTc<F>) {
         if (nk <= 64 || (SKIP_SEL && n > top_k)) return;
         attend_rows_tc_stage<F, MAX_H, ALIGNED16>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, out, r0,
                                                   *reinterpret_cast<AttnTcSmem<MAX_H>*>(dyn_smem));
@@ -705,11 +700,7 @@ __global__ void __launch_bounds__(kTcThreads, 4) attend_rows_tc_h8_sel_kernel(
     const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos, const int32_t* __restrict__ sel,
     int top_k, float scale, const uint8_t* __restrict__ cache, int64_t cs, float* __restrict__ out) {
     extern __shared__ __align__(16) uint8_t dyn_smem[];
-    if constexpr (F == KvFmt::Int8
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-                  || F == KvFmt::Fp8
-#endif
-    )
+    if constexpr (kAttendRowsTc<F>)
         attend_rows_tc_h8_sel_stage<F>(q, ld_q, pos, sel, top_k, scale, cache, (size_t) cs, out,
                                        *reinterpret_cast<AttnTcSmem<8>*>(dyn_smem));
 }
