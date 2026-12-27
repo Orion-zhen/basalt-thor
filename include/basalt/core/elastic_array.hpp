@@ -68,6 +68,7 @@ public:
     uint64_t backed() const { return backed_; }
     uint64_t capacity() const { return reserved_; }
     uint64_t granule() const { return gran_; }
+    bool uses_reservoir() const { return reservoir_ != nullptr; }
     uint64_t read_only_end() const { return read_only_end_; }
     /// Bytes backed by physical pages currently shared with at least one other ElasticArray.
     uint64_t shared_bytes() const;

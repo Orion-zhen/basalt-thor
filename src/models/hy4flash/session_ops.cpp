@@ -259,7 +259,7 @@ bool Session::use_wide(int rows, std::string& err) {
     struct EndCall { Session& s; int was; ~EndCall() { s.set_card(was); } } end_call{*this, card_};
     for (int c = 0; c < (split_ ? 2 : 1); ++c) {
         set_card(c);
-        if (!sc_->wide.rows && !make_wide(c, err)) return false;
+        if (!sc_->wide.rows && !make_wide(err)) return false;
     }
     wide_bufs_ = true;
     for (int c = 0; c < (split_ ? 2 : 1); ++c) {
@@ -269,29 +269,14 @@ bool Session::use_wide(int rows, std::string& err) {
     return true;
 }
 
-bool Session::make_wide(int card, std::string& err) {
+bool Session::make_wide(std::string& err) {
     Scratch& sc = *sc_;
     const int64_t E = g_.n_embd;
     const int B = m_.batch_rows();
     bool lent = false;
     for (int attempt = 0;; ++attempt) {
         std::string e;
-        bool ok = make_bufs(sc.wide, B, e);
-        if (ok && card == m_.head_card()) {
-            void *f = nullptr, *lg = nullptr;
-            ok = cudaMalloc(&f, (size_t) B * E * 4) == cudaSuccess &&
-                 cudaMalloc(&lg, (size_t) B * g_.n_vocab * 4) == cudaSuccess;
-            if (f) sc.wide.dev.push_back(f);
-            if (lg) sc.wide.dev.push_back(lg);
-            sc.wide_fin = (float*) f;
-            sc.wide_logits = (float*) lg;
-            if (!ok) {
-                cudaGetLastError();
-                sc.wide.release();
-                e = "out of device memory for a batch window's logits";
-            }
-        }
-        if (ok) {
+        if (make_bufs(sc.wide, B, e)) {
             // the rows past a window's own run the graphs' row-wise kernels: they start as zeros, never as stray bits
             cudaMemset(sc.wide.X, 0, (size_t) B * 4 * E * 4);
             cudaMemset(sc.wide.Xn, 0, (size_t) B * 4 * E * 4);

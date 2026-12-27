@@ -229,6 +229,17 @@ model::Result Session::prepare() {
         set_card(c);
         if (!ensure_tier_staging(e)) { set_card(0); return {model::Status::Error, "hy4flash: " + e}; }
     }
+#if BASALT_CUDA_CC == 110
+    // Place the permanent batch window before the expert weights use up the large pages.
+    if (m_.planning() && !split_ && m_.batch_rows() > kMaxWindow) {
+        uint64_t bytes = 0;
+        make_bufs(sc_->wide, m_.batch_rows(), e, &bytes);
+        void* base = nullptr;
+        if (cudaMalloc(&base, bytes) != cudaSuccess) return {model::Status::Error, "out of device memory for the batch window"};
+        sc_->wide.dev.push_back(base);
+        if (!make_wide(e)) return {model::Status::Error, e};
+    }
+#endif
     if (ncards > 1) {
         std::vector<int> open_cards;
         std::vector<std::shared_ptr<core::ExpertTier>> built;
@@ -260,6 +271,23 @@ model::Result Session::prepare() {
         if (!ensure_tier(e)) { set_card(0); return {model::Status::Error, "hy4flash: " + e}; }
     }
     set_card(0);
+#if BASALT_CUDA_CC == 110
+    // Map the common prompt sizes before loading the weights fills the host page cache.
+    if (m_.planning() && !split_ && tier_->all_on_main()) {
+        Bufs probe;
+        uint64_t capacity = 0;
+        make_bufs(probe, kMaxChunk, e, &capacity);
+        if (!sc_->prompt.open(capacity, e, 32)) return {model::Status::Error, e};
+        int rows = kMaxWindow;
+        while (rows < m_.context() && rows < 8192) rows *= 2;
+        make_bufs(probe, rows, e, &sc_->prompt_keep);
+        // Borrow only a complete workspace from the KV floor, leaving small pools to the sessions.
+        auto& pool = m_.kv_pool(0).reservoir;
+        const bool borrow = pool.free_bytes() >= sc_->prompt.span(sc_->prompt_keep);
+        if ((borrow || prompt_room(sc_->prompt_keep)) &&
+            !sc_->prompt.ensure(sc_->prompt_keep, 0, e, stream_, borrow ? &pool : nullptr)) return {model::Status::Error, e};
+    }
+#endif
     // what a slot's drafter takes, for the pool's count: one made and given back
     if (m_.dfly() && m_.drafter_bytes() == 0) {
         ToCard hc(*this, m_.head_card());

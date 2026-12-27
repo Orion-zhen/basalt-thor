@@ -156,18 +156,30 @@ void Session::adopt(Scratch& sc) {
 }
 
 // The buffers for `R` rows; false (with nothing left allocated) when the card has no room. With `count` it allocates nothing and
-// adds up the device bytes they would take (each rounded up to the driver's 2 MiB pages, an upper bound).
+// adds up their device bytes, rounding separate allocations to 2 MiB and packed slices to 256 bytes.
 bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
     const int64_t E = g_.n_embd;
     bool ok = true;
     static float counted[4];   // a stand-in address the count mode hands out (nothing reads it)
+    // Rebuild the views at the requested shape: buffer sizes also select the arithmetic kernels.
+    const bool wide = sc_ && &b == &sc_->wide;
+    uint8_t* arena = BASALT_CUDA_CC == 110 && &b == &big_ ? sc_->prompt.data() : nullptr;
+    if (wide && !b.dev.empty()) arena = (uint8_t*) b.dev.front();
+    uint64_t used = 0;
     auto f = [&](int64_t n) {
         void* p = nullptr;
+        const uint64_t bytes = std::max<int64_t>(n, 4) * 4;
         if (count) {
-            *count += (std::max<uint64_t>((uint64_t) n * 4, 16) + (2ull << 20) - 1) / (2ull << 20) * (2ull << 20);
+            const uint64_t align = wide ? 256 : 2ull << 20;
+            *count += (bytes + align - 1) & ~(align - 1);
             return counted;
         }
-        if (!ok || cudaMalloc(&p, std::max<size_t>((size_t) n * 4, 16)) != cudaSuccess) {
+        if (arena) {
+            float* slice = (float*) (arena + used);
+            used += (bytes + 255) & ~255ull;
+            return slice;
+        }
+        if (!ok || cudaMalloc(&p, bytes) != cudaSuccess) {
             ok = false;
             return (float*) nullptr;
         }
@@ -315,7 +327,7 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
         }
         stq_v8_max = lo;
         // Only the prompt and its size probe need batch slots. The wide decode window also uses make_bufs.
-        if ((count || &b == &big_) && stq_v8_max >= kStqFusedRows && (!tier_ || !tier_->all_on_main())) {
+        if (!wide && stq_v8_max >= kStqFusedRows && (!tier_ || !tier_->all_on_main())) {
             const size_t stq_batch_b = (size_t) kStageExperts * m_.expert_stride();
             for (uint8_t*& blobs : b.stq_batch_blobs) blobs = (uint8_t*) f((int64_t) ((stq_batch_b + 3) / 4));
         }
@@ -345,56 +357,15 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
     const size_t engram_sc_b = m_.pack().engram.present
                                    ? sc_al(5 * E, (int64_t) m_.pack().engram.n_cols() * m_.pack().engram.row_values) : 0;
     const size_t q8_sc_b = R > kMaxWindow ? std::max({attn_sc_b, ffn_sc_b, dense_sc_b, engram_sc_b}) : 0;
-    if (count) {
-        f((int64_t) ((mmq_xq_b + 3) / 4));
-        if (xq_xn_b > 0) f((int64_t) ((xq_xn_b + 3) / 4));
-        if (q8_sc_b > 0) f((int64_t) ((q8_sc_b + 3) / 4));
-        if (prompt_mmq) f((int64_t) ((basalt::prefill::mmq::q8_bytes(R, g_.n_latent) + 3) / 4));
-        if (stq_prompt) f((int64_t) ((((size_t) R * g_.n_latent * 2) + 3) / 4));
-        b = Bufs();
-        return true;
-    }
-    if (ok) {
-        void* q = nullptr;
-        if (cudaMalloc(&q, mmq_xq_b) != cudaSuccess) ok = false;
-        else {
-            b.dev.push_back(q);
-            b.mmq_xq = q;
-            b.q8_act_bytes = mmq_xq_b;
-        }
-    }
-    if (ok && xq_xn_b > 0) {
-        void* qx = nullptr;
-        if (cudaMalloc(&qx, xq_xn_b) != cudaSuccess) ok = false;
-        else {
-            b.dev.push_back(qx);
-            b.xq_xn = qx;
-        }
-    }
-    if (ok && q8_sc_b > 0) {
-        void* qsc = nullptr;
-        if (cudaMalloc(&qsc, q8_sc_b) != cudaSuccess) ok = false;
-        else {
-            b.dev.push_back(qsc);
-            b.q8_sc_t = (uint16_t*) qsc;
-            b.q8_sc_cap = q8_sc_b;
-        }
-    }
-    if (ok && prompt_mmq) {
-        void* ql = nullptr;
-        if (cudaMalloc(&ql, basalt::prefill::mmq::q8_bytes(R, g_.n_latent)) != cudaSuccess) ok = false;
-        else {
-            b.dev.push_back(ql);
-            b.xq_lat = ql;
-        }
-    }
-    if (ok && stq_prompt) {
-        void* q = nullptr;
-        if (cudaMalloc(&q, (size_t) R * (size_t) g_.n_latent * sizeof(uint16_t)) != cudaSuccess) ok = false;
-        else {
-            b.dev.push_back(q);
-            b.stq_x_f16 = (uint16_t*) q;
-        }
+    const auto bytes = [&](size_t n) { return f((int64_t) ((n + 3) / 4)); };
+    b.mmq_xq = bytes(mmq_xq_b);
+    b.q8_act_bytes = mmq_xq_b;
+    if (xq_xn_b) b.xq_xn = bytes(xq_xn_b);
+    if (q8_sc_b) b.q8_sc_t = (uint16_t*) bytes(q8_sc_b);
+    b.q8_sc_cap = q8_sc_b;
+    if (prompt_mmq) b.xq_lat = bytes(basalt::prefill::mmq::q8_bytes(R, g_.n_latent));
+    if (stq_prompt) {
+        b.stq_x_f16 = (uint16_t*) bytes((size_t) R * g_.n_latent * sizeof(uint16_t));
         const int64_t n_pairs = (int64_t) R * g_.n_used;
         const int64_t v8_words = stq_v8_host_words(g_.n_expert);
         for (int i = 0; ok && i < 2; ++i) {
@@ -403,6 +374,15 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
         }
         b.stq_v8_max_rows = stq_v8_max;
     }
+    if (wide && card_ == m_.head_card()) {
+        sc_->wide_fin = f((int64_t) R * E);
+        sc_->wide_logits = f((int64_t) R * g_.n_vocab);
+    }
+    if (count) {
+        b = Bufs();
+        return true;
+    }
+    if (ok && arena && !wide) ok = sc_->prompt.ensure(used, 0, err, stream_);
     if (!ok) {
         b.release();
         cudaGetLastError();   // a smaller try must not find this failed allocation as the last error of its first launch
@@ -427,6 +407,19 @@ bool Session::vram_fits(uint64_t need, bool last_resort) {
         return true;   // no reading: the allocation decides
     }
     return ctxp::chunk_fits(paging, need, avail, last_resort);
+}
+
+// Leave the pool's working margin for slot growth while a prompt holds the scratch.
+bool Session::prompt_room(uint64_t need) const {
+    size_t free = 0, total = 0;
+    return core::gpu_mem_info(&free, &total) == cudaSuccess && free >= need + tier_->free_floor() + kPoolKeep;
+}
+
+void Session::trim_prompt_for(uint64_t need) {
+    if (!sc_->prompt.backed() || sc_->prompt_busy) return;
+    if (sc_->prompt.uses_reservoir()) {
+        if (need > m_.kv_pool(0).reservoir.free_bytes()) sc_->prompt.trim(0);
+    } else if (!prompt_room(need)) sc_->prompt.trim(0);
 }
 
 // The session's row buffers are `b`'s from here on.

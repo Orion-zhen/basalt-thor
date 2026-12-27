@@ -1,6 +1,7 @@
 // src/models/hy4flash/session_bufs.hpp - the constants, the expert plan types and the row buffers and forward scratch of a Hy4-flash session.
 #pragma once
 
+#include "basalt/core/elastic_array.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -130,6 +131,10 @@ struct Bufs {
 struct Scratch {
     int device = -1;
     Bufs dec;
+    // Thor: the prompt owns this range through its last chunk, including decode turns between layers.
+    core::ElasticArray prompt;
+    uint64_t prompt_keep = 0;
+    bool prompt_busy = false;
     // a batch window's row buffers, its head's rows and logits: made at the first window wider than a session's own
     Bufs wide;
     float *wide_fin = nullptr, *wide_logits = nullptr;

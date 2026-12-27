@@ -405,6 +405,7 @@ bool Session::ensure_positions(int64_t positions, std::string& err) {
         for (int c = 0; c < cards; ++c) {
             core::SharedKvPool& pool = m_.kv_pool(c);
             const uint64_t need = pk_[(size_t) c].growth(positions);
+            if (need) trim_prompt_for(need);
             const std::lock_guard<std::mutex> lk(pool.mu);
             if (need > pool.pool.free()) {
                 grow_failed_ = true;

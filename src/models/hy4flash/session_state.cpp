@@ -136,6 +136,7 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
         ToCard tc(*this, c);
         cudaStreamSynchronize(stream_);
         if (low) {
+            sc_->prompt.trim(0);
             tier_->lend_all();
         } else {
             if (!tier_->reclaim(e, /*restore=*/true)) return {model::Status::Error, "hy4flash: " + e};
@@ -156,6 +157,7 @@ model::Result Session::set_vram_reserve(int64_t mib, int64_t& expert_slots) {
     for (int c = 0; c < nc; ++c) {
         ToCard tc(*this, c);
         cudaStreamSynchronize(stream_);
+        sc_->prompt.trim(0);
         if (!tier_->replan(mib, e)) return {model::Status::Error, "hy4flash: " + e};
         expert_slots += tier_->gpu_slots();
     }

@@ -162,6 +162,7 @@ bool Session::open_prompt_both(int total, std::string& err) {
     if (!split_) {
         set_card(0);
         if (!open_prompt(total, err)) return false;
+        sc_->prompt_busy = true;
         open_stq_peers(rows_);   // the second card's STQ prefill workers beside the chunk
         return true;
     }
@@ -281,6 +282,8 @@ void Session::release_prompt_card() {
     use(sc_->dec);
     ring_close();
     big_.release();
+    sc_->prompt_busy = false;
+    sc_->prompt.trim(lent_ ? 0 : sc_->prompt_keep);
     if (tier_) {
         std::string e;
         if (lent_ && !tier_->reclaim(e, /*restore=*/true)) basalt::log::warn("basalt hy4flash", "the expert tier stays small: %s", e.c_str());
@@ -378,6 +381,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     // the encoder's region goes where a short prompt's buffers go (open_prompt): in what the tier left free, then in the
     // slots beside the base arena, then in the fewest base slots that make room for it (a bounded lend), and only then in
     // the room of every slot the tier lends; images_done gives them back with their experts
+    if (enc.needs_region(plan)) trim_prompt_for(enc.region_bytes(plan));
     for (int step = 0; enc.needs_region(plan); ++step) {
         if (enc.reserve(plan, err)) break;
         if (!tier_ || step == 2) return {model::Status::Error, "hy4flash: " + err};

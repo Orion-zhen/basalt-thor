@@ -94,6 +94,8 @@ public:
     void adopt(Scratch& sc);
     bool make_bufs(Bufs& b, int R, std::string& err, uint64_t* count = nullptr);
     static bool vram_fits(uint64_t need, bool last_resort = false);
+    bool prompt_room(uint64_t need) const;
+    void trim_prompt_for(uint64_t need);
     void use(const Bufs& b);
     // session_prompt.cpp
     bool open_prompt(int total, std::string& err, int forced_rows = 0, int max_rows = 0);
@@ -275,7 +277,7 @@ private:
     bool wide_bufs_ = false;          // a batch window of more rows than a session's own runs on the cards' wide buffers
     float* bt_logits_ = nullptr;   // the logits the last head wrote (the head card's): a batch's sessions take their rows
     bool use_wide(int rows, std::string& err);
-    bool make_wide(int card, std::string& err);
+    bool make_wide(std::string& err);
     template <class Fn>
     void each_seg(int64_t pos0, int R, Fn&& fn) {
         if (bsegs_.empty()) fn(Seg{this, 0, R, pos0, 0});
