@@ -589,7 +589,7 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
         amax = thor && F8 ? i8::warp_amax(amax) : warp_max(amax);
         if (lane == 0) sh_m[wg] = amax;
     }
-    if constexpr (thor && F8) {
+    if constexpr (thor) {
         const float d = kernels::warp_row_sum(dot, lane);
         if (lane % 8 == 0) sh_d[lane / 8][wg] = d;
     } else {

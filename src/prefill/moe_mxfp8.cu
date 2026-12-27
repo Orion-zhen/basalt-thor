@@ -1,6 +1,7 @@
 // src/prefill/moe_mxfp8.cu - see include/basalt/prefill/moe_mxfp8.hpp.
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mxfp8_scale.cuh"
+#include "basalt/kernels/gemm_tiles.cuh"
 #if BASALT_CUDA_CC == 110
 #include "basalt/kernels/tcgen05.cuh"
 #endif
@@ -330,21 +331,13 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
     for (int j = 0; j < staged * 8 / kThreads; ++j) {
         const int i = threadIdx.x + j * kThreads;
         const int r = i >> 3, q = i & 7;
-#if BASALT_CUDA_CC == 110
-        if (r >= n_rows) {
-            *reinterpret_cast<uint4*>(as + swa(r, q << 4)) = {};
-            continue;
-        }
-#else
         if (i >= n_rows * 8) break;
-#endif
         const int src_row = GATHER ? tok_s[r] : (brow0 + (first + r < cnt ? r : 0));
         cp_async16(as + swa(r, q << 4), a_codes + (size_t) src_row * (size_t) w_cols + (size_t) kt * kBK + (q << 4));
     }
     const int r = threadIdx.x;
 #if BASALT_CUDA_CC == 110
     const int dst = tc05::scale_index(r);
-    if (r >= n_rows && r < staged) reinterpret_cast<unsigned*>(as + ACodeBytes)[dst] = 0;
 #else
     const int dst = r;
 #endif
@@ -431,12 +424,7 @@ __global__ __launch_bounds__(kThreads, (W4 || BASALT_CUDA_CC == 110) ? 2 : 1) vo
     const int rt = a.row_tiles;
     const int key = (int) blockIdx.x;
     if (key >= a.blk_off[a.n] * rt) return;
-    int lo = 0, hi = a.n;
-    while (hi - lo > 1) {
-        const int mid = (lo + hi) >> 1;
-        if (a.blk_off[mid] * rt <= key) lo = mid; else hi = mid;
-    }
-    const int j = lo;
+    const int j = kernels::expert_for(a.blk_off, a.n, key, rt);
     const int nb = a.blk_off[j + 1] - a.blk_off[j];
     const int local = key - a.blk_off[j] * rt;
     const int rb = local / nb;
@@ -503,6 +491,9 @@ __global__ __launch_bounds__(kThreads, (W4 || BASALT_CUDA_CC == 110) ? 2 : 1) vo
         cm_store(cm, smem + NS * AStage);
     }
 
+#if BASALT_CUDA_CC == 110
+#pragma unroll 2
+#endif
     for (int kt = 0; kt < nkt; ++kt) {
         cp_wait<0>();
 #if BASALT_CUDA_CC == 110

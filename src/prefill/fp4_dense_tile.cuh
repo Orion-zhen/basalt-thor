@@ -165,6 +165,40 @@ __global__ __launch_bounds__(Shared<SWIGLU>::threads, Shared<SWIGLU>::min_blocks
     static_assert(BT == 128);
     if (ct < kBlockTokens) tc_product(sh, ct, ktiles);
     tc05::wait(sh.mma, 0);
+    if constexpr (SWIGLU && F32) {
+        if (p.q_codes) {
+            // One lane owns two complete quantization groups and their paired up values.
+            const int row = ct % BT, t = token_begin + row, col = warp_n * 32;
+            const float g = t < p.tokens ? p.gs[t] : 0.0f;
+            const float ag = __fmul_rn(g, *p.ws[0]), au = __fmul_rn(g, *p.ws[1]);
+            const float qg = *p.q_g, raw_inv = qg > 0.0f ? 1.0f / qg : 0.0f;
+            const float inv = isfinite(raw_inv) ? raw_inv : 0.0f;
+            float v[4][16];
+            tc05::read64<loaded_rows - 32>(sh.mma.base, row, col, v);
+            sync_consumers<Tile::warps>();
+            if (ct < 32) tc05::release<Tile::tmem>(sh.mma);
+            const int b = (row_begin + col) / 16;
+            if (t >= p.tokens) {
+                store_scale(t, b, 0);
+                store_scale(t, b + 1, 0);
+                return;
+            }
+            auto* out = reinterpret_cast<uint2*>(p.q_codes + (int64_t) t * (p.q_cols / 2));
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                float m = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const float gate = __fmul_rn(v[i][j], ag), up = __fmul_rn(v[i + 2][j], au);
+                    v[i][j] = __fmul_rn(kernels::silu_quotient(gate), up);
+                    m = fmaxf(m, fabsf(v[i][j]));
+                }
+                store_scale(t, b + i, quantize16(v[i], m, qg, inv, out[b + i]));
+            }
+            if (b == 0) p.q_gs[t] = qg;
+            return;
+        }
+    }
     // Layout F places gate and up in the same lane, ready for the warp epilogue.
     int frag[kMmaTokens][2][16];
 #pragma unroll

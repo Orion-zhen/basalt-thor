@@ -265,15 +265,10 @@ __global__ __launch_bounds__(kThreads, 2) void kernel(const __grid_constant__ Ar
             }
             j = __reduce_max_sync(0xffffffffu, match);
         } else {
-            int lo = 0, hi = a.n;
-            while (hi - lo > 1) {
-                const int mid = (lo + hi) >> 1;
-                if (a.blk_off[mid] <= y) lo = mid; else hi = mid;
-            }
-            j = lo;
+            j = kernels::expert_for(a.blk_off, a.n, y);
         }
         tp = y - a.blk_off[j];
-        if constexpr (Stream) {
+        if constexpr (Stream || (Tma && Gate)) {
             // Schedule adjacent token blocks together to reuse each weight stripe in L2.
             if ((tp | 1) < a.blk_off[j + 1] - a.blk_off[j]) {
                 const int idx = (tp & 1) * gridDim.y + rb;
@@ -342,7 +337,7 @@ __global__ __launch_bounds__(kThreads, 2) void kernel(const __grid_constant__ Ar
                     cp_async16(st.b.code + row * 64 + lb, src.codes[k][row % Stripe::Rows] + lb);
                 }
             } else if constexpr (Stream) weights<Gate, false, true>(st.b, blob + a.w_off, rb, a.half, cols, k, true);
-            if (!Stream || (r & ~15) < rows)
+            if (!(Stream || Tma) || (r & ~15) < rows)
                 activations<Gate>(st, k, codes, scales, rr, Tma || (k + 1) * kKTile <= cols);
         }
         cp_commit();
@@ -381,7 +376,7 @@ __global__ __launch_bounds__(kThreads, 2) void kernel(const __grid_constant__ Ar
     }
     constexpr int Step = Tma ? 2 : 1;
     const int steps = nkt / Step;
-#pragma unroll (Stream ? kDepth : 1)
+#pragma unroll (Stream ? kDepth : Tma ? 2 : 1)
     for (int i = 0; i < steps; ++i) {
         const int kt = i * Step;
         const bool full = Tma || (kt + 1) * kKTile <= cols;

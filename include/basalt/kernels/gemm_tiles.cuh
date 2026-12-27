@@ -17,4 +17,23 @@ __device__ __forceinline__ int2 grouped_tile(int index, int nx, int ny, int grou
     return make_int2(first + local % width, local / width);
 }
 
+// Find the last expert starting at or before key, skipping empty experts with equal offsets.
+// A warp probes the plan (up to 1024 experts) first by groups of 32, then within one group.
+__device__ __forceinline__ int expert_for(const int32_t* offsets, int n, int key, int tiles = 1) {
+#if BASALT_CUDA_CC == 110
+    const int lane = threadIdx.x & 31;
+    int i = lane * 32;
+    const int start = __reduce_max_sync(0xffffffffu, i < n && offsets[i] * tiles <= key ? i : 0);
+    i = start + lane;
+    return __reduce_max_sync(0xffffffffu, i < n && offsets[i] * tiles <= key ? i : 0);
+#else
+    int lo = 0, hi = n;
+    while (hi - lo > 1) {
+        const int mid = (lo + hi) >> 1;
+        if (offsets[mid] * tiles <= key) lo = mid; else hi = mid;
+    }
+    return lo;
+#endif
+}
+
 }  // namespace basalt::kernels

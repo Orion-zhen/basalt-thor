@@ -325,7 +325,12 @@ void Context::run(const Product& p, void* stream) {
     const ggml_type t = (ggml_type) p.type;
     const int64_t qk = ggml_blck_size(t), bpr = p.w_cols / qk;
     // the grid always covers max_rows; opt_rows only picks the tile width
-    const int64_t opt = p.opt_rows > 0 && p.opt_rows < p.max_rows ? p.opt_rows : p.max_rows;
+    int64_t opt = p.opt_rows > 0 && p.opt_rows < p.max_rows ? p.opt_rows : p.max_rows;
+#if BASALT_CUDA_CC == 110
+    // One busy expert need not widen every tile. With 16 experts and at least eight row tiles,
+    // both widths schedule whole tiles on Thor's 20 SMs, preserving the K accumulation order.
+    if (t == GGML_TYPE_NVFP4 && p.w_ptrs && p.n == kGatherGroupMax && p.w_rows >= 1024 && opt > 48) opt = 48;
+#endif
     const mmq_args a = {(const char*) p.w, t, (const int*) p.xq, p.ids, p.bounds, p.dst,
                         p.w_cols, p.w_rows, p.total_rows, bpr, p.total_rows, p.ld_dst,
                         p.n, p.n, (int64_t) (p.expert_bytes / ggml_type_size(t)), 0, 0,

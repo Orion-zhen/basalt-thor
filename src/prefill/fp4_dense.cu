@@ -254,6 +254,24 @@ template <int N, class F> __device__ __forceinline__ void with_live(int live, F&
 }
 #endif
 
+__device__ __forceinline__ uint8_t quantize16(const float* v, float m, float g, float inv_g, uint2& out) {
+    const __nv_fp8_storage_t sb = __nv_cvt_float_to_fp8(m * inv_g * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3);
+    const float sd = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3)));
+    const float sd_g = sd * g;
+    const float raw_inv = sd_g > 0.0f ? 1.0f / sd_g : 0.0f;
+    const float inv = isfinite(raw_inv) ? raw_inv : 0.0f;
+    uint32_t w[2] = {0, 0};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        unsigned short c;
+        asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
+            : "=h"(c) : "f"(v[2 * j] * inv), "f"(v[2 * j + 1] * inv));   // the first source is the high nibble
+        w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
+    }
+    out = make_uint2(w[0], w[1]);
+    return sb;
+}
+
 #include "fp4_dense_tile.cuh"
 
 // A supplied row maximum makes all 16-value groups independent. The other paths
@@ -359,20 +377,8 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
             v[4 * i] = t.x; v[4 * i + 1] = t.y; v[4 * i + 2] = t.z; v[4 * i + 3] = t.w;
             m = fmaxf(m, fmaxf(fmaxf(fabsf(t.x), fabsf(t.y)), fmaxf(fabsf(t.z), fabsf(t.w))));
         }
-        const __nv_fp8_storage_t sb = __nv_cvt_float_to_fp8(m * inv_g * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3);
-        const float sd = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3)));
-        const float sd_g = sd * g;
-        const float raw_inv = sd_g > 0.0f ? 1.0f / sd_g : 0.0f;
-        const float inv = isfinite(raw_inv) ? raw_inv : 0.0f;
-        uint32_t w[2] = {0, 0};
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            unsigned short c;
-            asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
-                : "=h"(c) : "f"(v[2 * j] * inv), "f"(v[2 * j + 1] * inv));   // the first source is the high nibble
-            w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
-        }
-        *reinterpret_cast<uint2*>(codes + r * (cols / 2) + 8 * b) = make_uint2(w[0], w[1]);
+        auto* out = reinterpret_cast<uint2*>(codes + r * (cols / 2));
+        const uint8_t sb = quantize16(v, m, g, inv_g, out[b]);
         srow[(tile_base + b / 16) * kScaleTileBytes + (b & 15)] = (uint8_t) sb;
     }
 }

@@ -195,11 +195,7 @@ __global__ __launch_bounds__(kThreads, 2) void down_512_kernel(const GemmArgs a)
     if (blockIdx.x >= tasks) return;
     if (threadIdx.x < 32) tc05::allocate(state);
     for (int key = blockIdx.x; key < tasks; key += gridDim.x) {
-        int lo = 0, hi = a.n;
-        while (hi - lo > 1) {
-            const int mid = (lo + hi) >> 1;
-            if (a.blk_off[mid] * row_tiles <= key) lo = mid; else hi = mid;
-        }
+        const int lo = kernels::expert_for(a.blk_off, a.n, key, row_tiles);
         const int nb = a.blk_off[lo + 1] - a.blk_off[lo];
         const int local = key - a.blk_off[lo] * row_tiles;
         const int rb = local / nb;

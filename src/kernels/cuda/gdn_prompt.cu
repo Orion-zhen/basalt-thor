@@ -818,7 +818,9 @@ void recurrence_impl(float* state, float* history, const In* qkv, const float* c
         // gdn_prepare_kernel (4 blocks/SM) when within range so no partial tail wave stalls prepare.
         const int64_t bytes_per_chunk =
             (int64_t) HK * sizeof(QkChunk) + (int64_t) HV * sizeof(Control) + (int64_t) CK * HV * S * sizeof(__nv_bfloat16);
-        int64_t slice_chunks = l2 > 0 ? ((int64_t) l2 * 3 / 10) / bytes_per_chunk : 24;
+        // With 32 BF16 heads, half of Thor's L2 holds 50 chunks and cuts state reloads between slices.
+        constexpr int l2_tenths = kThor32<In, HV> ? 5 : 3;
+        int64_t slice_chunks = l2 > 0 ? ((int64_t) l2 * l2_tenths / 10) / bytes_per_chunk : 24;
         const int64_t prep_wave = (int64_t) 4 * n / HK;
         if (prep_wave > 0 && slice_chunks >= prep_wave)
             slice_chunks = (slice_chunks / prep_wave) * prep_wave;
