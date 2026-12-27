@@ -15,18 +15,18 @@ __device__ __forceinline__ void unpack_mx4(const uint8_t* src, int kt, int pitch
 #pragma unroll
         for (int row = tid >> 2; row < kBR; row += 64) {
             const int pad = (row * pitch + kt * kB4Row) & 15;
-            const auto* p = CM ? src + row * kB4CmRowStride : src + row * kB4RowStride + pad;
-            const int off = CM ? 4 + q * 16 : q * kB4Block;
-            const auto* w = reinterpret_cast<const unsigned*>(p + (off & ~3));
-            const unsigned sc = p[CM ? q : off];
+            const int off = row * kB4RowStride + pad + q * kB4Block;
+            const unsigned sc = CM ? src[8192 + (row >> 5) * 128 + q * 32 + (row & 31)] : src[off];
             const unsigned mask = sc == 255 ? 0 : 0x0f0f0f0fu;
             reinterpret_cast<uint8_t*>(sb)[4 * tc05::scale_index(row) + q] = sc == 255 ? 0 : sc;
             uint2 lo, hi;
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 const int shift = 8 * (q + 1);
-                const unsigned a = CM ? w[2 * i] : __funnelshift_rc(w[2 * i], w[2 * i + 1], shift);
-                const unsigned c = CM ? w[2 * i + 1] : __funnelshift_rc(w[2 * i + 1], w[2 * i + 2], shift);
+                const int pos = CM ? q * 2048 + cm_row_off(row, 2 * i) : (off & ~3) + 8 * i;
+                const auto* w = reinterpret_cast<const unsigned*>(src + pos);
+                const unsigned a = CM ? w[0] : __funnelshift_rc(w[0], w[1], shift);
+                const unsigned c = CM ? w[1] : __funnelshift_rc(w[1], w[2], shift);
                 const unsigned l = __byte_perm(a, c, 0x6420), h = __byte_perm(a, c, 0x7531);
                 (i ? lo.y : lo.x) = (l & mask) | ((h & mask) << 4);
                 (i ? hi.y : hi.x) = ((l >> 4) & mask) | (h & (mask << 4));
@@ -34,21 +34,21 @@ __device__ __forceinline__ void unpack_mx4(const uint8_t* src, int kt, int pitch
             *reinterpret_cast<uint2*>(b + swa(row, 32 * q)) = lo;
             *reinterpret_cast<uint2*>(b + swa(row, 32 * q + 16)) = hi;
         }
-        return;
-    }
+    } else {
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int row = (tid >> 2) + 64 * (i >> 2), ks = i & 3;
-        const int group = row >> 5;
-        const unsigned sc = src[8192 + group * 128 + (row & 31) + ks * 32];
-        const auto* w = reinterpret_cast<const unsigned*>(src + group * 2048 + ks * 512 +
-                                                          32 * (q ^ ((group & 1) * 2)) + 4 * (row & 7));
-        const int perm = row & 8 ? 0x7632 : 0x5410;
-        const unsigned lo = __byte_perm(w[0], w[32], perm) >> ((row & 16) >> 2);
-        const unsigned hi = __byte_perm(w[64], w[96], perm) >> ((row & 16) >> 2);
-        if (q == 0) reinterpret_cast<uint8_t*>(sb)[4 * tc05::scale_index(row) + ks] = sc == 255 ? 0 : sc;
-        *reinterpret_cast<uint16_t*>(b + swa(row, 32 * ks + q * 2)) = sc == 255 ? 0 : pack4(lo);
-        *reinterpret_cast<uint16_t*>(b + swa(row, 32 * ks + 16 + q * 2)) = sc == 255 ? 0 : pack4(hi);
+        for (int i = 0; i < 8; ++i) {
+            const int row = (tid >> 2) + 64 * (i >> 2), ks = i & 3;
+            const int group = row >> 5;
+            const unsigned sc = src[8192 + group * 128 + (row & 31) + ks * 32];
+            const auto* w = reinterpret_cast<const unsigned*>(src + group * 2048 + ks * 512 +
+                                                              32 * (q ^ ((group & 1) * 2)) + 4 * (row & 7));
+            const int perm = row & 8 ? 0x7632 : 0x5410;
+            const unsigned lo = __byte_perm(w[0], w[32], perm) >> ((row & 16) >> 2);
+            const unsigned hi = __byte_perm(w[64], w[96], perm) >> ((row & 16) >> 2);
+            if (q == 0) reinterpret_cast<uint8_t*>(sb)[4 * tc05::scale_index(row) + ks] = sc == 255 ? 0 : sc;
+            *reinterpret_cast<uint16_t*>(b + swa(row, 32 * ks + q * 2)) = sc == 255 ? 0 : pack4(lo);
+            *reinterpret_cast<uint16_t*>(b + swa(row, 32 * ks + 16 + q * 2)) = sc == 255 ? 0 : pack4(hi);
+        }
     }
 }
 
@@ -121,13 +121,14 @@ __device__ __forceinline__ void store_f32(float* dst, const float v[4][16]) {
 __device__ __forceinline__ void store_w4(const GemmArgs& a, int i, int j, float v[4][16]) {
     const int64_t dst = a.dst_ids ? a.dst_ids[i] : i;
     if (a.mx_codes) {
+        const float cap = a.relu2_cap;
         const int64_t off = dst * a.row_tiles * kBR + j;
 #pragma unroll
         for (int b = 0; b < 2; ++b) {
 #pragma unroll
             for (int k = 0; k < 32; ++k) {
                 float& x = v[2 * b + k / 16][k % 16];
-                const float c = fmaxf(a.relu2_cap * tanhf(x / a.relu2_cap), 0.0f);
+                const float c = fmaxf(cap * fast_tanh(cap == 16.0f ? x * 0.0625f : x / cap), 0.0f);
                 x = c * c;
             }
             put_block32(v + 2 * b, a.mx_codes + off + 32 * b, a.mx_scales + off / 32 + b);
@@ -207,7 +208,7 @@ __global__ __launch_bounds__(kThreads, 2) void down_512_kernel(const GemmArgs a)
         const auto* w = reinterpret_cast<const uint8_t*>(a.blobs[lo]) + a.w_off;
         auto load = [&](int kt) {
             load_stage<false, false, false>(kt % kNS, kt, smem, nullptr, rows > kTileTokens ? 2 : 1, row, rows, 0,
-                                           a.a_codes, a.a_scales, 512, w, stages * kBlockBytes, rb, 0);
+                                           a.a_codes, a.a_scales, 512, w, stages * kBlockBytes, rb, 0, 2048);
             cp_commit();
         };
         load(0);
