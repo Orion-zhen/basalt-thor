@@ -97,6 +97,11 @@ bool Session::run_body(const int32_t* tokens, int R, int64_t pos0, int head_rows
     ring_wait_idle();
     ring_layer_[0] = ring_layer_[1] = -1;
     const bool prefill = big_.rows != 0;
+    // Keep the prompt's row partition intact. Only the resident path can give decode the shared scratch between layers.
+    const bool interleave = BASALT_CUDA_CC == 110 && prefill_ && prefill_->decode_turn && !split_ && !lent_ &&
+                            R > kMaxWindow && tier_ && tier_->all_on_main();
+    constexpr double slice_ms = 350;
+    double next_turn = interleave ? now_ms() + slice_ms : 0;
     const bool fuse_hc = m_.diag_dump().empty() && E == 3072;
     const bool chain = BASALT_CUDA_CC == 110 && fuse_hc && big_bufs_ && R >= 512;
     bool attn_ready = false;
@@ -154,8 +159,16 @@ bool Session::run_body(const int32_t* tokens, int R, int64_t pos0, int head_rows
         }
         std::swap(X_, Xn_);
         if (!m_.diag_dump().empty()) dump("l_out-" + std::to_string(l), X_, (int64_t) R * 4 * E);
-        if (prefill_live_ && *prefill_live_ && l + 1 < g_.n_layers)
-            (*prefill_live_)(prefill_t0_ + (int) ((int64_t) prefill_n_ * (l + 1) / g_.n_layers));
+        if (prefill_ && prefill_->live && l + 1 < g_.n_layers)
+            prefill_->live(prefill_t0_ + (int) ((int64_t) prefill_n_ * (l + 1) / g_.n_layers));
+        if (interleave && l + 1 < g_.n_layers && now_ms() >= next_turn && prompt_room(0)) {
+            if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+                err = "the prompt failed before a decode window";
+                return false;
+            }
+            if (!prefill_->decode_turn()) return false;
+            next_turn = now_ms() + slice_ms;
+        }
     }
     if (!join_moe(err)) return false;
     if (tier_) tier_->pump(-1, core::ExpertTier::kAllPieces);

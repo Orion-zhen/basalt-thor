@@ -227,6 +227,8 @@ struct PrefillRequest : PrefillCallbacks {
     /// Optional, at a settled interior pass boundary. The absolute position and running state are valid for this
     /// call only. A model may skip it and must keep its normal partition of the read.
     std::function<bool(int64_t, const core::RunningState&, std::string&)> checkpoint;
+    /// On the serving thread, run a window of other slots at a synchronized boundary inside this chunk.
+    std::function<bool()> decode_turn;
 };
 
 /// Model-owned per-conversation state (recurrent state, KV, windows).

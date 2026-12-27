@@ -645,7 +645,7 @@ private:
     float *h_x_ = nullptr, *d_x_ = nullptr, *h_rows_ = nullptr, *d_rows_ = nullptr, *h_e_ = nullptr, *h_evalid_ = nullptr;
     float *d_e_ = nullptr, *d_evalid_ = nullptr;
     uint8_t *eraw_ = nullptr, *h_eraw_ = nullptr, *d_eraw_ = nullptr;
-    const std::function<void(int)>* prefill_live_ = nullptr;
+    const model::PrefillRequest* prefill_ = nullptr;
     int prefill_t0_ = 0, prefill_n_ = 0;
     std::vector<int32_t> hid_, by_off_, by_cur_, by_pairs_, map_h_, tok_buf_, bounds_buf_;
     const float** rowptr_d_ = nullptr;

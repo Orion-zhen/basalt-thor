@@ -318,22 +318,17 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (!open_prompt_both(std::max(r.total_tokens, r.n_tokens), err)) return {model::Status::Error, "hy4flash: " + err};
     if (tier_) { turn_h0_ = tier_->hits(); turn_l0_ = tier_->lookups(); }
     const int chunk = m_.diag_rows() > 0 ? std::min(rows_, m_.diag_rows()) : rows_;
-    struct NextDrain {
+    struct EndChunk {
         Session* s;
-        ~NextDrain() {
+        ~EndChunk() {
+            s->prefill_ = nullptr;
             s->drain_next_engram();
             s->next_chunk_pos0_ = 0;
             s->next_chunk_R_ = 0;
             s->next_chunk_toks_ = nullptr;
         }
-    } next_drain{this};
-    struct LiveGuard {
-        const std::function<void(int)>*& live;
-        int& t0;
-        int& n;
-        ~LiveGuard() { live = nullptr; t0 = 0; n = 0; }
-    } live_guard{prefill_live_, prefill_t0_, prefill_n_};
-    prefill_live_ = r.live ? &r.live : nullptr;
+    } end_chunk{this};
+    prefill_ = &r;
     for (int t0 = 0; t0 < r.n_tokens; t0 += chunk) {
         if (r.stop && r.stop()) break;
         const int n = std::min(chunk, r.n_tokens - t0);

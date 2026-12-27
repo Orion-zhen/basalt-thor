@@ -590,6 +590,15 @@ Flow SessionRequest::read_to(int64_t to) {
                 };
             }
             bool failed = false;
+            if (gridded && pr.others && !beside) {
+                pr.decode_turn = [&] {
+                    if (!rt_.read_window_ready()) return true;
+                    mark_first_phase(FirstTokenTiming::Read);
+                    failed = !rt_.next_batch_window() || !rt_.drain_split_pipeline();
+                    mark_first_phase(FirstTokenTiming::Slots);
+                    return !failed;
+                };
+            }
             {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
                 mark_first_phase(FirstTokenTiming::Other);
