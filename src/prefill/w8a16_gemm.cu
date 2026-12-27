@@ -19,65 +19,146 @@ __global__ void unpack(const uint16_t* blocks, uint4* dst, int vectors) {
 }
 
 __global__ void unpack_planes(const uint2* codes, const uint16_t* scales, uint4* dst) {
-    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    // A second grid dimension interleaves 32-row stripes of gate and up.
+    const int stripe = blockIdx.y * gridDim.x * blockDim.x;
+    const int t = stripe + blockIdx.x * blockDim.x + threadIdx.x;
     const uint2 q = codes[t];
     const __half2 d = __half2half2(__ushort_as_half(scales[t / 4]));
-    dst[t] = make_uint4(kernels::dequant_i8x2(q.x, 0, d), kernels::dequant_i8x2(q.x, 1, d),
-                        kernels::dequant_i8x2(q.y, 0, d), kernels::dequant_i8x2(q.y, 1, d));
+    dst[t + stripe] = make_uint4(kernels::dequant_i8x2(q.x, 0, d), kernels::dequant_i8x2(q.x, 1, d),
+                                 kernels::dequant_i8x2(q.y, 0, d), kernels::dequant_i8x2(q.y, 1, d));
 }
 
-template<bool SwiGLU>
 __global__ void pack_x(const float2* x, const float2* gate, __half2* dst, int pairs) {
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= pairs) return;
     float2 a = x[t];
     if (gate) {
         const float2 g = gate[t];
-        a.x *= (SwiGLU ? g.x : 1.f) / (1.f + expf(-g.x));
-        a.y *= (SwiGLU ? g.y : 1.f) / (1.f + expf(-g.y));
+        a.x *= 1.f / (1.f + expf(-g.x));
+        a.y *= 1.f / (1.f + expf(-g.y));
     }
     dst[t] = __float22half2_rn(a);
 }
 
-// One map spans all groups. The activation and output strides may include a suffix not used by the product.
-template<bool Gated>
-__global__ void grouped_kernel(const __grid_constant__ tm::Fp8TmaDescriptors maps, int tokens, int steps,
-                               int xs, int ys, float scale, const float* gate, uint16_t* y) {
-    __shared__ kernels::tc05::GemmPipe<256, 3, __half> pipe;
-    extern __shared__ __align__(1024) unsigned char buf[];
-    const int group = blockIdx.z, row = blockIdx.x * 128;
-    const int tile = group * gridDim.y + blockIdx.y;
-    float v[4][16];
-    pipe.tile(buf, maps, row, tile * 256, steps, v, group * xs * 2);
-    const int token = row + (threadIdx.x & 127);
-    if (token >= tokens) return;
-    const int off = (token * gridDim.z + group) * ys + blockIdx.y * 256 + (threadIdx.x >> 7) * 64;
+__device__ void store_half16(uint16_t* dst, const float* v) {
+    ulonglong4_32a p;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        uint4 p[2];
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            float a = v[i][2 * j], b = v[i][2 * j + 1];
-            if constexpr (Gated) {
-                const float2 g = *reinterpret_cast<const float2*>(gate + off + 16 * i + 2 * j);
-                a *= 1.f / (1.f + expf(-g.x));
-                b *= 1.f / (1.f + expf(-g.y));
-            } else {
-                a *= scale;
-                b *= scale;
-            }
-            reinterpret_cast<__half2*>(p)[j] = __floats2half2_rn(a, b);
-        }
-        *reinterpret_cast<uint4*>(y + off + 16 * i) = p[0];
-        *reinterpret_cast<uint4*>(y + off + 16 * i + 8) = p[1];
-    }
+    for (int j = 0; j < 8; ++j) reinterpret_cast<__half2*>(&p)[j] = __floats2half2_rn(v[2 * j], v[2 * j + 1]);
+    *reinterpret_cast<ulonglong4_32a*>(dst) = p;
 }
+
+template<bool SwiGLU> struct Projection {
+    float* y;
+    int n, first;
+    uint16_t* packed;
+
+    __device__ void store(int token, int col, float v[4][16]) const {
+        if (col >= n) return;
+        const int64_t off = int64_t(token) * n + col;
+        if constexpr (SwiGLU) {
+            if (packed) {
+                // Each 64-column TMEM fragment holds 32 gate values followed by their up values.
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+#pragma unroll
+                    for (int j = 0; j < 16; ++j) {
+                        const float g = v[i][j];
+                        v[i + 2][j] *= g / (1.f + expf(-g));
+                    }
+                    store_half16(packed + off / 2 + 16 * i, v[i + 2]);
+                }
+                return;
+            }
+        } else if (packed && col % 256 < 192) {
+            auto* dst = packed + off / 256 * 192 + col % 256;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) store_half16(dst + 16 * i, v[i]);
+            return;
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+#pragma unroll
+            for (int j = 0; j < 16; j += 8) {
+                const float* a = v[i] + j;
+                asm volatile("st.global.v8.f32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};"
+                             :: "l"(y + off + 16 * i + j), "f"(a[0]), "f"(a[1]), "f"(a[2]), "f"(a[3]),
+                                "f"(a[4]), "f"(a[5]), "f"(a[6]), "f"(a[7]) : "memory");
+            }
+        }
+    }
+};
+
+// One map spans all groups. The activation and output strides may include a suffix not used by the product.
+template<bool Gated> struct Grouped {
+    uint16_t* y;
+    const float* gate;
+    float scale;
+    int groups, n, xs, ys;
+    static constexpr int first = 0;
+
+    __device__ int x_byte(int col) const { return (col / n) * xs * 2; }
+    __device__ void store(int token, int col, const float v[4][16]) const {
+        const int off = (token * groups + col / n) * ys + col % n;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            ulonglong4_32a gates[2], p;
+            if constexpr (Gated) {
+                const auto* src = reinterpret_cast<const ulonglong4_32a*>(gate + off + 16 * i);
+                gates[0] = src[0];
+                gates[1] = src[1];
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float a = v[i][2 * j], b = v[i][2 * j + 1];
+                if constexpr (Gated) {
+                    const float2 g = reinterpret_cast<const float2*>(gates)[j];
+                    a *= 1.f / (1.f + expf(-g.x));
+                    b *= 1.f / (1.f + expf(-g.y));
+                } else {
+                    a *= scale;
+                    b *= scale;
+                }
+                reinterpret_cast<__half2*>(&p)[j] = __floats2half2_rn(a, b);
+            }
+            *reinterpret_cast<ulonglong4_32a*>(y + off + 16 * i) = p;
+        }
+    }
+};
 
 template <class Y>
 void project(dense_tc::Params<__half, Y>& p, const uint16_t* x, const uint16_t* w, int tokens, int total, int k, cudaStream_t s) {
     p.x = tm::fp8_tma_map(reinterpret_cast<const uint8_t*>(x), tokens, k * 2, dense_tc::Pipe<__half>::M, 128);
     p.w[0] = tm::fp8_tma_map(reinterpret_cast<const uint8_t*>(w), total, k * 2, dense_tc::N, 128);
     dense_tc::launch(p, tokens, total, k, s);
+}
+
+template<bool SwiGLU>
+void project_planes(const uint16_t* x16, int tokens, int k, std::initializer_list<Plane> out,
+                    uint16_t* w16, bool expand, void* stream, uint16_t* h16) {
+    const auto s = static_cast<cudaStream_t>(stream);
+    dense_tc::Params<__half, Projection<SwiGLU>> p{};
+    auto unpack_plane = [&](const Plane& o, int row, int stripe) {
+        const auto* codes = static_cast<const uint2*>(o.codes);
+        const auto* scales = o.scales ? o.scales : reinterpret_cast<const uint16_t*>(codes + o.n * k / 8);
+        dim3 grid(stripe * k / (8 * 256), o.n / stripe);
+        unpack_planes<<<grid, 256, 0, s>>>(codes, scales, reinterpret_cast<uint4*>(w16 + row * k));
+    };
+    int total = 0;
+    for (auto it = out.begin(); it != out.end(); ++it) {
+        if (SwiGLU && out.end() - it == 2) {
+            if (expand) {
+                unpack_plane(it[0], total, 32);
+                unpack_plane(it[1], total + 32, 32);
+            }
+            p.out[p.count++] = {nullptr, 2 * it->n, total, h16};
+            total += 2 * it->n;
+            break;
+        }
+        if (expand) unpack_plane(*it, total, it->n);
+        p.out[p.count++] = {it->y, it->n, total, it->prefix};
+        total += it->n;
+    }
+    project(p, x16, w16, tokens, total, k, s);
 }
 
 }  // namespace
@@ -102,33 +183,25 @@ void gemm_segmented(const uint16_t* x, int tokens, int k, const q8::Projection* 
 
 void gemm_packed(const uint16_t* x16, int tokens, int k, std::initializer_list<Plane> out,
                  uint16_t* w16, bool expand, void* stream) {
-    const auto s = static_cast<cudaStream_t>(stream);
-    dense_tc::Params<__half, float> p{};
-    int total = 0;
-    for (const auto& o : out) {
-        if (expand) {
-            const auto* codes = static_cast<const uint2*>(o.codes);
-            const int vectors = o.n * k / 8;
-            const auto* scales = o.scales ? o.scales : reinterpret_cast<const uint16_t*>(codes + vectors);
-            unpack_planes<<<vectors / 256, 256, 0, s>>>(codes, scales, reinterpret_cast<uint4*>(w16 + total * k));
-        }
-        p.out[p.count++] = {o.y, o.n, total, nullptr};
-        total += o.n;
-    }
-    project(p, x16, w16, tokens, total, k, s);
+    project_planes<false>(x16, tokens, k, out, w16, expand, stream, nullptr);
 }
 
-void pack(const float* x, uint16_t* x16, int elements, void* stream, const float* gate, bool swiglu) {
+void pack(const float* x, uint16_t* x16, int elements, void* stream, const float* gate) {
     const int pairs = elements / 2;
-    auto kernel = swiglu ? pack_x<true> : pack_x<false>;
-    kernel<<<tm::div_up(pairs, 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+    pack_x<<<tm::div_up(pairs, 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
         reinterpret_cast<const float2*>(x), reinterpret_cast<const float2*>(gate), reinterpret_cast<__half2*>(x16), pairs);
 }
 
 void gemm_planes(const float* x, int tokens, int k, std::initializer_list<Plane> out, uint16_t* x16,
-                 uint16_t* w16, bool expand, void* stream, const float* gate) {
-    pack(x, x16, tokens * k, stream, gate);
+                 uint16_t* w16, bool expand, void* stream) {
+    pack(x, x16, tokens * k, stream);
     gemm_packed(x16, tokens, k, out, w16, expand, stream);
+}
+
+void gemm_swiglu(const float* x, int tokens, int k, std::initializer_list<Plane> out, uint16_t* h16,
+                 uint16_t* x16, uint16_t* w16, bool expand, void* stream) {
+    pack(x, x16, tokens * k, stream);
+    project_planes<true>(x16, tokens, k, out, w16, expand, stream, h16);
 }
 
 void gemm_grouped(const uint16_t* x, const void* blocks, int tokens, int groups, int k, int n, int xs, int ys,
@@ -138,11 +211,16 @@ void gemm_grouped(const uint16_t* x, const void* blocks, int tokens, int groups,
         const int vectors = groups * n * k / 8;
         unpack<<<vectors / 256, 256, 0, s>>>(static_cast<const uint16_t*>(blocks), reinterpret_cast<uint4*>(w16), vectors);
     }
-    const tm::Fp8TmaDescriptors maps{tm::fp8_tma_map(reinterpret_cast<const uint8_t*>(x), tokens, groups * xs * 2, 128, 128),
-                                     tm::fp8_tma_map(reinterpret_cast<const uint8_t*>(w16), groups * n, k * 2, 256, 128)};
-    auto kernel = gate ? grouped_kernel<true> : grouped_kernel<false>;
-    constexpr int bytes = kernels::tc05::GemmPipe<256, 3, __half>::Bytes;
-    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
-    kernel<<<dim3(tm::div_up(tokens, 128), n / 256, groups), 512, bytes, s>>>(maps, tokens, k / 64, xs, ys, scale, gate, y);
+    auto run = [&]<bool Gated>() {
+        dense_tc::Params<__half, Grouped<Gated>> p{};
+        p.count = 1;
+        p.out[0] = {y, gate, scale, groups, n, xs, ys};
+        p.x = tm::fp8_tma_map(reinterpret_cast<const uint8_t*>(x), tokens, groups * xs * 2, 128, 128);
+        p.w[0] = tm::fp8_tma_map(reinterpret_cast<const uint8_t*>(w16), groups * n, k * 2, dense_tc::N, 128);
+        p.group = n / dense_tc::N;
+        dense_tc::launch_grid<1>(p, tokens, groups * n, k, s);
+    };
+    if (gate) run.template operator()<true>();
+    else run.template operator()<false>();
 }
 }  // namespace basalt::prefill::w8a16

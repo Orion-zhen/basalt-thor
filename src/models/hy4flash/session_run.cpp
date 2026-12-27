@@ -97,6 +97,9 @@ bool Session::run_body(const int32_t* tokens, int R, int64_t pos0, int head_rows
     ring_wait_idle();
     ring_layer_[0] = ring_layer_[1] = -1;
     const bool prefill = big_.rows != 0;
+    const bool fuse_hc = m_.diag_dump().empty() && E == 3072;
+    const bool chain = BASALT_CUDA_CC == 110 && fuse_hc && big_bufs_ && R >= 512;
+    bool attn_ready = false;
     for (int l = 0; l < g_.n_layers; ++l) {
         if (prefill) {
             core::progress_at("hy4flash prefill: layer", l, pos0);
@@ -110,27 +113,40 @@ bool Session::run_body(const int32_t* tokens, int R, int64_t pos0, int head_rows
             if (!(bsegs_.empty() ? layer_replayed(l, pos0, R, hc, err) : layer_batched(l, pos0, R, hc, err))) return false;
             continue;
         }
-        bk::hc_mixes_plain(X_, F(l, "hc_attn_fn.weight"), F(l, "hc_attn_scale.weight"), F(l, "hc_attn_base.weight"), R, 8, hc, hcws_, coef_, stream_);
-        bk::hc_pre_rms_norm(X_, coef_, bk::kHcCoef, F(l, "attn_norm.weight"), R, E, g_.rms_eps, cur_, xn_, stream_);
+        if (!attn_ready) {
+            bk::hc_mixes_plain(X_, F(l, "hc_attn_fn.weight"), F(l, "hc_attn_scale.weight"), F(l, "hc_attn_base.weight"), R, 8, hc, hcws_, coef_, stream_);
+            bk::hc_pre_rms_norm(X_, coef_, bk::kHcCoef, F(l, "attn_norm.weight"), R, E, g_.rms_eps, cur_, xn_, stream_);
+        }
         if (diag(l)) dump("attn_norm-" + std::to_string(l), xn_, (int64_t) R * E);
-        const bool fuse_hc = m_.diag_dump().empty() && E == 3072;
         const double ta = now_ms();
-        if (!attention(l, pos0, R, err, fuse_hc)) return false;
+        if (!attention(l, pos0, R, err, fuse_hc, chain ? &hc : nullptr)) return false;
         t_att_ms_ += now_ms() - ta;
         if (!fuse_hc) bk::hc_post(attn_, X_, coef_, bk::kHcCoef, R, E, Xn_, stream_);
         std::swap(X_, Xn_);
         if (diag(l)) dump("hc_attn_out-" + std::to_string(l), X_, (int64_t) R * 4 * E);
-        bk::hc_mixes_plain(X_, F(l, "hc_ffn_fn.weight"), F(l, "hc_ffn_scale.weight"), F(l, "hc_ffn_base.weight"), R, 8, hc, hcws_, coef_, stream_);
-        bk::hc_pre_rms_norm(X_, coef_, bk::kHcCoef, F(l, "ffn_norm.weight"), R, E, g_.rms_eps, cur_, xn_, stream_);
+        if (!chain) {
+            bk::hc_mixes_plain(X_, F(l, "hc_ffn_fn.weight"), F(l, "hc_ffn_scale.weight"), F(l, "hc_ffn_base.weight"), R, 8, hc, hcws_, coef_, stream_);
+            bk::hc_pre_rms_norm(X_, coef_, bk::kHcCoef, F(l, "ffn_norm.weight"), R, E, g_.rms_eps, cur_, xn_, stream_);
+        }
         if (diag(l)) dump("ffn_norm-" + std::to_string(l), xn_, (int64_t) R * E);
         const double tf = now_ms();
         if (!ffn(l, R, err, fuse_hc)) return false;
         t_ffn_ms_ += now_ms() - tf;
         if (fuse_hc) {
-            if (l < g_.n_dense)
-                add_norm_hc_post(mlp_, nullptr, F(l, "post_ffw_norm.weight"), g_.rms_eps, X_, coef_, bk::kHcCoef, R, E, Xn_, stream_);
+            const float* a = l < g_.n_dense ? mlp_ : moe_out_;
+            const float* b = l < g_.n_dense ? nullptr : sh_;
+#if BASALT_CUDA_CC == 110
+            // Engram changes X before the next mix. A hand-off transfers only X, not coef or xn.
+            const int next = l + 1;
+            const auto& layers = m_.pack().engram.layers;
+            attn_ready = chain && next < g_.n_layers && !(split_ && next == cut_) &&
+                         std::find(layers.begin(), layers.end(), next) == layers.end();
+            if (attn_ready)
+                hc_post_mix_pre(a, b, F(l, "post_ffw_norm.weight"), X_, F(next, "hc_attn_fn.weight"), F(next, "hc_attn_scale.weight"),
+                                F(next, "hc_attn_base.weight"), F(next, "attn_norm.weight"), hc, R, coef_, Xn_, xn_, stream_);
             else
-                add_norm_hc_post(moe_out_, sh_, F(l, "post_ffw_norm.weight"), g_.rms_eps, X_, coef_, bk::kHcCoef, R, E, Xn_, stream_);
+#endif
+                add_norm_hc_post(a, b, F(l, "post_ffw_norm.weight"), g_.rms_eps, X_, coef_, bk::kHcCoef, R, E, Xn_, stream_);
         } else {
             bk::rms_norm_rows(mlp_, F(l, "post_ffw_norm.weight"), mlp2_, R, E, g_.rms_eps, stream_);
             if (diag(l)) dump("ffn_out-" + std::to_string(l), mlp2_, (int64_t) R * E);

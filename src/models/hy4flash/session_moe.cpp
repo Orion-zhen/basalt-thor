@@ -8,7 +8,7 @@ namespace basalt::models::hy4flash {
 
 #if BASALT_CUDA_CC == 110
 namespace wa = basalt::prefill::w8a16;
-static wa::Plane plane(const DevTensor* w, int n, float* y) { return {w->ptr, w->q8_planes_scales, n, y}; }
+static wa::Plane plane(const DevTensor* w, int n, float* y = nullptr) { return {w->ptr, w->q8_planes_scales, n, y}; }
 #endif
 
 bool Session::ffn(int l, int R, std::string& err, bool fuse_tail) {
@@ -28,11 +28,10 @@ bool Session::ffn(int l, int R, std::string& err, bool fuse_tail) {
             const int F = g_.n_ff;
             if (big_bufs_ && arows_ >= 1024 && E % 64 == 0 && wg->q8_planes && wu->q8_planes && wdn->q8_planes && F % 256 == 0 &&
                 (size_t) 4 * F * E <= pair_rows_bytes_ && (size_t) 2 * F * E <= h_bytes_ && (size_t) 2 * arows_ * F <= q8_act_bytes_) {
-                auto* x16 = static_cast<uint16_t*>(mmq_xq_);
-                wa::gemm_planes(xn_, n, E, {plane(wg, F, gate), plane(wu, F, up)}, x16,
+                auto* h16 = reinterpret_cast<uint16_t*>(gu_);
+                wa::gemm_swiglu(xn_, n, E, {plane(wg, F), plane(wu, F)}, h16, static_cast<uint16_t*>(mmq_xq_),
                                 reinterpret_cast<uint16_t*>(pair_rows_), off == 0, stream_);
-                wa::pack(up, x16, n * F, stream_, gate, true);
-                wa::gemm_packed(x16, n, F, {plane(wdn, E, mlp_)}, reinterpret_cast<uint16_t*>(h_), off == 0, stream_);
+                wa::gemm_packed(h16, n, F, {plane(wdn, E, mlp_)}, reinterpret_cast<uint16_t*>(h_), off == 0, stream_);
                 continue;
             }
 #endif
@@ -244,9 +243,9 @@ void Session::moe_head(int l, int R, bool prompt) {
         (size_t) 6 * E * L <= h_bytes_ && (size_t) rows_ * std::max(E, L) <= (size_t) 2 * arows_ * max_heads_ * kRowWidth) {
         auto* x16 = reinterpret_cast<uint16_t*>(qcur_);
         auto* w16 = reinterpret_cast<uint16_t*>(h_);
-        wa::gemm_planes(xn_, R, E, {plane(wrd, L, xlat_), plane(wsg, L, sg), plane(wsu, L, su)}, x16, w16, true, stream_);
-        wa::pack(su, x16, R * L, stream_, sg, true);
-        wa::gemm_packed(x16, R, L, {plane(wsdn, E, sh_)}, w16, true, stream_);
+        auto* h16 = reinterpret_cast<uint16_t*>(gu_);
+        wa::gemm_swiglu(xn_, R, E, {plane(wrd, L, xlat_), plane(wsg, L), plane(wsu, L)}, h16, x16, w16, true, stream_);
+        wa::gemm_packed(h16, R, L, {plane(wsdn, E, sh_)}, w16, true, stream_);
         return;
     }
 #endif

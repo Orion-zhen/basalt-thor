@@ -11,10 +11,23 @@ namespace tm = kernels::fp8_tma;
 constexpr int N = 256, Stages = 4, Workers = N * 2;
 template <class In, int Cluster = 1> using Pipe = tc::GemmPipe<N, Stages, In, Cluster>;
 
+struct Bf16 {
+    uint16_t* y;
+    int64_t ld;
+    int first;
+    const float* scale;
+
+    __device__ void store(int token, int col, const float v[4][16]) const {
+        uint16_t* dst = y + token * ld + col;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) kernels::store_bf16x16(dst + 16 * i, v[i]);
+    }
+};
+
 // Expanded FP16 weights occupy one contiguous map. INT8 segments keep their own maps and row scales.
-template <class In, class Y = uint16_t> struct Params {
+template <class In, class Out = Bf16> struct Params {
     tm::TmaMap x, w[std::is_same_v<In, int8_t> ? i8::kMaxSegments : 1];
-    struct Out { Y* y; int64_t ld; int first; const float* scale; } out[i8::kMaxSegments];
+    Out out[i8::kMaxSegments];
     const float* x_scale;
     int tokens, mt, nt, count, steps, group;
 };
@@ -26,7 +39,7 @@ __device__ __forceinline__ void sync_tiles() {
 }
 
 template <class In, int Cluster, class Y>
-__global__ void __cluster_dims__(Cluster, 1, 1) gemm_kernel(const __grid_constant__ Params<In, Y> p) {
+__global__ __launch_bounds__(Workers + 64) void __cluster_dims__(Cluster, 1, 1) gemm_kernel(const __grid_constant__ Params<In, Y> p) {
     constexpr bool I8 = std::is_same_v<In, int8_t>;
     extern __shared__ __align__(1024) unsigned char buf[];
     __shared__ Pipe<In, Cluster> pipe;
@@ -54,9 +67,11 @@ __global__ void __cluster_dims__(Cluster, 1, 1) gemm_kernel(const __grid_constan
             const auto& o = p.out[seg];
             const int local = col0 - o.first;
             if (t == Workers) {
+                int x_byte = 0;
+                if constexpr (requires { o.x_byte(local); }) x_byte = o.x_byte(local);
 #pragma unroll (Stages)
                 for (int k = 0; k < p.steps; ++k, ++it)
-                    pipe.load(buf, p.x, p.w[I8 ? seg : 0], row0, I8 ? local : col0, k, it);
+                    pipe.load(buf, p.x, p.w[I8 ? seg : 0], row0, I8 ? local : col0, k, it, x_byte);
             } else if (t < Workers) {
                 const int row = t & 127, col = (t / 128) * 64;
                 const int token = row0 + row;
@@ -78,25 +93,7 @@ __global__ void __cluster_dims__(Cluster, 1, 1) gemm_kernel(const __grid_constan
                         }
                     }
                 }
-                if (token >= p.tokens) continue;
-                if constexpr (std::is_same_v<Y, float>) {
-                    if (local + col >= o.ld) continue;
-                    float* dst = o.y + token * o.ld + local + col;
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-#pragma unroll
-                        for (int j = 0; j < 16; j += 8) {
-                            const float* a = v[i] + j;
-                            asm volatile("st.global.v8.f32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};"
-                                         :: "l"(dst + 16 * i + j), "f"(a[0]), "f"(a[1]), "f"(a[2]), "f"(a[3]),
-                                            "f"(a[4]), "f"(a[5]), "f"(a[6]), "f"(a[7]) : "memory");
-                        }
-                    }
-                } else {
-                    uint16_t* dst = o.y + token * o.ld + local + col;
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) kernels::store_bf16x16(dst + 16 * i, v[i]);
-                }
+                if (token < p.tokens) o.store(token, local + col, v);
             }
         }
     }
@@ -117,7 +114,7 @@ void launch_grid(Params<In, Y>& p, int tokens, int rows, int k, cudaStream_t str
     FP8_TMA_CUDA_CHECK(cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev));
     // Budget a quarter of L2 for INT8 weights. Activations, scales and wider BF16 stores share the cache.
     const int budget = std::is_same_v<In, int8_t> ? l2 / 4 : l2 / 2;
-    p.group = kernels::tiles_per_group(p.nt, int64_t(N) * k * sizeof(In), budget);
+    if (!p.group) p.group = kernels::tiles_per_group(p.nt, int64_t(N) * k * sizeof(In), budget);
     // With two token tiles per cluster, 12 weight tiles keep a little over one Thor wave in flight.
     if constexpr (Cluster == 2) p.group = std::min(p.group, 12);
     const int blocks = std::min(sms / Cluster, p.mt * p.nt) * Cluster;

@@ -77,6 +77,7 @@ struct NativeExpertLayout {
     /// some entry's squared-ReLU value needs (n_embd a multiple of 64; not with the v1 or old kernels).
     bool colmajor_down = false;
     bool down_sectors = false;          ///< resident MXFP4 down, 64 rows per tile, mutually exclusive with colmajor_down
+    bool nvfp4_tiled = false;           ///< resident 1536-wide NVFP4 matrices in Nvfp4Tile stripes
 };
 /// `L` (from native_expert_layout) as a gateless expert: n_ff up rows at the blob's start, then the down rows; h =
 /// relu(cap tanh(u / cap))^2.

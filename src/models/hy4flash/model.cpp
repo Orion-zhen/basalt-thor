@@ -16,6 +16,9 @@
 #include "basalt/log.hpp"
 #include "basalt/model/pack_json.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#if BASALT_CUDA_CC == 110
+#include "basalt/prefill/moe_fp4.hpp"
+#endif
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
@@ -832,7 +835,23 @@ model::Result Hy4Model::attach(const model::LoadRequest&, std::vector<std::uniqu
     for (size_t c = 0; c < shared_tier_.size(); ++c) {   // a tier reserves and backs its slots on the card that runs its layers
         if (!shared_tier_[c].tier) continue;
         OnDevice here(card_device((int) c));
-        if (!shared_tier_[c].tier->attach(err)) return {model::Status::Error, "hy4flash: " + err};
+        auto& tier = *shared_tier_[c].tier;
+        if (!tier.attach(err)) return {model::Status::Error, "hy4flash: " + err};
+#if BASALT_CUDA_CC == 110
+        // Only permanent homes survive loans and never exchange places with raw CPU blobs.
+        const auto& g = pack_.geo;
+        if (tier.main_card_homes() == g.n_expert && g.n_latent == 1536 && g.n_ff_exp == 1536) {
+            std::vector<const uint8_t*> blobs(g.n_expert);
+            for (int l = 0; l < tier_layers(c); ++l) {
+                auto& el = pack_.experts[tier_lo(c) + l];
+                if (el.gu_type != GGML_TYPE_NVFP4 || el.d_type != GGML_TYPE_NVFP4 || el.has_per_expert()) continue;
+                for (int e = 0; e < g.n_expert; ++e) blobs[e] = tier.locate(l, e).dev;
+                prefill::fp4::tile_experts(blobs.data(), g.n_expert);
+                el.nvfp4_tiled = true;
+            }
+            cudaDeviceSynchronize();
+        }
+#endif
     }
     if (dfly_) {   // the drafts' head screen, made from the head the reads placed
         OnDevice here(card_device(head_card()));

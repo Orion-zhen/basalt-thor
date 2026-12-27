@@ -437,6 +437,153 @@ void add_norm_hc_post(const float* a, const float* b, const float* w, float eps,
                    a, b, w, eps, x, coef, coef_stride, out);
 }
 
+#if BASALT_CUDA_CC == 110
+namespace {
+
+__device__ __forceinline__ float hc_dot4(float4 a, float4 w, float v) {
+    v = fmaf(a.x, w.x, v); v = fmaf(a.y, w.y, v);
+    v = fmaf(a.z, w.z, v); v = fmaf(a.w, w.w, v);
+    return v;
+}
+
+__device__ __forceinline__ float4 hc_madd(float4 x, float p, float4 v) {
+    return make_float4(fmaf(x.x, p, v.x), fmaf(x.y, p, v.y), fmaf(x.z, p, v.z), fmaf(x.w, p, v.w));
+}
+
+// One token per block. Keep all four updated streams in registers through the projection and collapse.
+__global__ void __launch_bounds__(256, 2)
+hc_post_mix_pre_kernel(const float* a, const float* __restrict__ b, const float* __restrict__ post_w,
+                       const float4* __restrict__ x, const float4* __restrict__ fn, const float* __restrict__ scale,
+                       const float* __restrict__ base, const float* __restrict__ pre_w, bk::HcPlainArgs hc,
+                       float* coef, float4* __restrict__ out, float4* xn) {
+    constexpr int E = 3072, N = E / 4;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, t = blockIdx.x;
+    __shared__ float red[16], pre[4];
+    __shared__ float4 norm[N];
+    __shared__ float partial[8][8][9], split_sum[8][9];
+
+    // Reproduce add_norm_hc_post's 512 scalar lanes, two per thread, before switching to float4.
+    float f[12];
+#pragma unroll
+    for (int j = 0; j < 12; ++j) {
+        const int i = t * E + tid + 256 * j;
+        f[j] = b ? a[i] + b[i] : a[i];
+    }
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        float ss = 0.f;
+#pragma unroll
+        for (int j = h; j < 12; j += 2) ss = fmaf(f[j], f[j], ss);
+        ss = warp_sum(ss);
+        if (!lane) red[h * 8 + warp] = ss;
+    }
+    __syncthreads();
+    float ss = 0.f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) ss += red[i];
+    const float inv = rsqrtf(ss / (float) E + hc.rms_eps);
+#pragma unroll
+    for (int j = 0; j < 12; ++j) {
+        const int i = tid + 256 * j;
+        reinterpret_cast<float*>(norm)[i] = f[j] * inv * post_w[i];
+    }
+    __syncthreads();
+
+    // Each 384-vector split has 128 lanes taking two vectors 256 apart and 128 taking one.
+    // Pair the former in one split with the latter in the other split of the same stream.
+    const int side = tid >> 7, k = tid & 127;
+    const int col[3] = {side * 384 + k, side * 384 + k + 256, (1 - side) * 384 + k + 128};
+    float* cf = coef + t * bk::kHcCoef;
+    float4 v[4][3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const float4 u = norm[col[j]];
+        float4 xs[4];
+#pragma unroll
+        for (int s = 0; s < 4; ++s) xs[s] = x[(t * 4 + s) * N + col[j]];
+#pragma unroll
+        for (int d = 0; d < 4; ++d) {
+            const float p = cf[4 + d];
+            float4 o = make_float4(u.x * p, u.y * p, u.z * p, u.w * p);
+#pragma unroll
+            for (int s = 0; s < 4; ++s) o = hc_madd(xs[s], cf[8 + 4 * s + d], o);
+            v[d][j] = o;
+            out[(t * 4 + d) * N + col[j]] = o;
+        }
+    }
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const int split = 2 * s + side;
+#pragma unroll
+        for (int m = 0; m < 9; ++m) {
+            const int row = (m * 4 + s) * N;
+            float r = hc_dot4(v[s][0], m == 8 ? v[s][0] : fn[row + col[0]], 0.f);
+            r = hc_dot4(v[s][1], m == 8 ? v[s][1] : fn[row + col[1]], r);
+            float q = hc_dot4(v[s][2], m == 8 ? v[s][2] : fn[row + col[2]], 0.f);
+            r = warp_sum(r);
+            q = warp_sum(q);
+            if (!lane) {
+                partial[split][warp & 3][m] = r;
+                partial[split ^ 1][4 + (warp & 3)][m] = q;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < 8 * 9) {
+        float r = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) r += partial[tid / 9][i][tid % 9];
+        split_sum[tid / 9][tid % 9] = r;
+    }
+    __syncthreads();
+    if (tid < 8) {
+        float sum = 0.f, m = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            sum += split_sum[i][8];
+            m += split_sum[i][tid];
+        }
+        m *= rsqrtf(sum / (float) (4 * E) + hc.rms_eps);
+        const float p = sigmoidf(m * scale[tid / 4] + base[tid]);
+        if (tid < 4) pre[tid] = cf[tid] = p + hc.hc_eps;
+        else cf[tid] = hc.magnitude * p + hc.hc_eps;
+    }
+    __syncthreads();
+
+    // Restore hc_pre_rms_norm's vector order: the upper half owns columns 1, 2, 0.
+    float4 y[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const float4 u = v[0][j];
+        y[j] = make_float4(u.x * pre[0], u.y * pre[0], u.z * pre[0], u.w * pre[0]);
+#pragma unroll
+        for (int s = 1; s < 4; ++s) y[j] = hc_madd(v[s][j], pre[s], y[j]);
+    }
+    const float4 ordered[3] = {side ? y[2] : y[0], side ? y[0] : y[1], side ? y[1] : y[2]};
+    ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) ss = hc_dot4(ordered[j], ordered[j], ss);
+    const float r = rsqrtf(block_sum<256>(ss, red) / (float) E + hc.rms_eps);
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int i = tid + 256 * j;
+        const float4 u = ordered[j];
+        xn[t * N + i] = make_float4(u.x * r * pre_w[4 * i], u.y * r * pre_w[4 * i + 1],
+                                    u.z * r * pre_w[4 * i + 2], u.w * r * pre_w[4 * i + 3]);
+    }
+}
+
+}  // namespace
+
+void hc_post_mix_pre(const float* a, const float* b, const float* post_w, const float* x, const float* fn,
+                     const float* scale, const float* base, const float* pre_w, bk::HcPlainArgs hc,
+                     int rows, float* coef, float* out, float* xn, void* stream) {
+    hc_post_mix_pre_kernel<<<rows, 256, 0, (cudaStream_t) stream>>>(a, b, post_w, (const float4*) x, (const float4*) fn,
+                                                                  scale, base, pre_w, hc, coef, (float4*) out, (float4*) xn);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+#endif
+
 // a sliding-window layer's row spans from the window's first position, read on the card (so a captured graph replays them for any
 // position): firsts, counts, fill and positions, `arows` apart
 __global__ void swa_meta_kernel(const int32_t* __restrict__ pos0, int R, int window, int arows, int32_t* __restrict__ meta) {

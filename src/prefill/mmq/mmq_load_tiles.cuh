@@ -9,6 +9,9 @@
 #include "mmq.cuh"
 
 #include "basalt/kernels/mxfp4_scale.hpp"
+#if BASALT_CUDA_CC == 110
+#include "basalt/kernels/nvfp4_tile.cuh"
+#endif
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q2_0(
         const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
@@ -644,7 +647,7 @@ static __device__ __forceinline__ float ggml_cuda_mmq_nvfp4_scale(const uint32_t
 // value j + 8 in the high one, so the tile gets 4 ints in value order and the sub-block's scale goes into the
 // per-16 scale slot (the Q3_K layout that ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma reads).  The per-expert FP32 scale
 // is not applied here (the caller applies it to the products).
-template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_nvfp4(
+template <ggml_type type, int J, bool fallback, bool Tiled = false> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_nvfp4(
         const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
@@ -669,17 +672,32 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             i = min(i, i_max);
         }
 
-        const block_nvfp4 * bxi = (const block_nvfp4 *) x + kbx0 + i*stride + kbx;
-
-        const int2 v0 = get_int_from_table_16(get_int_b4(bxi->qs, 2*sb + 0), kvalues_fp4);
-        const int2 v1 = get_int_from_table_16(get_int_b4(bxi->qs, 2*sb + 1), kvalues_fp4);
+        uint2 q;
+        float scale;
+#if BASALT_CUDA_CC == 110
+        if constexpr (Tiled) {
+            using Tile = basalt::kernels::Nvfp4Tile;
+            constexpr int blocks = Tile::K / QK_NVFP4;
+            const int row = kbx0 / blocks + i, k = (kbx0 % blocks + kbx) * nsub + sb;
+            const auto& tile = reinterpret_cast<const Tile*>(x)[row / Tile::Rows];
+            q = tile.block(row % Tile::Rows, k);
+            scale = tile.scale(row % Tile::Rows, k);
+        } else
+#endif
+        {
+            const block_nvfp4 * bxi = (const block_nvfp4 *) x + kbx0 + i*stride + kbx;
+            q = make_uint2(get_int_b4(bxi->qs, 2*sb + 0), get_int_b4(bxi->qs, 2*sb + 1));
+            scale = ggml_cuda_mmq_nvfp4_scale(bxi->d[sb]);
+        }
+        const int2 v0 = get_int_from_table_16(q.x, kvalues_fp4);
+        const int2 v1 = get_int_from_table_16(q.y, kvalues_fp4);
         const int k0 = 4*txi;
 
         x_qs[i*sram_stride + k0 + 0] = v0.x;
         x_qs[i*sram_stride + k0 + 1] = v1.x;
         x_qs[i*sram_stride + k0 + 2] = v0.y;
         x_qs[i*sram_stride + k0 + 3] = v1.y;
-        x_df[i*sram_stride + txi]    = ggml_cuda_mmq_nvfp4_scale(bxi->d[sb]);
+        x_df[i*sram_stride + txi]    = scale;
     }
 }
 

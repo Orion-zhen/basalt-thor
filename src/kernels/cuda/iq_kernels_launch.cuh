@@ -222,6 +222,11 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
             return;
         }
 #if BASALT_CUDA_CC == 110
+        if (L.nvfp4_tiled) {
+            native_nvfp4_rows2_kernel<false, 1536, true><<<dim3(grid.x / 2, grid.y), 256, 0, s>>>(
+                grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            return;
+        }
         if (!g_old_kernels && !g_grouped_v1 && L.n_embd == 1536) {
             if (L.n_ff == 1536) {
                 const dim3 g2(grid.x / 2, grid.y);
@@ -287,6 +292,17 @@ template<int TD>
 void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
                  float* out, bool dep = false, bool mxfp4_cpasync = false) {
+#if BASALT_CUDA_CC == 110
+    if constexpr (TD == 40) {
+        if (L.nvfp4_tiled) {
+            const dim3 g2(grid.x / 2, grid.y);
+            auto k = native_nvfp4_rows2_kernel<true, 1536, true>;
+            if (dep) launch_dependent(k, g2, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (float*) nullptr);
+            else k<<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, nullptr);
+            return;
+        }
+    }
+#endif
     if constexpr (!kSplit<TD>) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (g_old_kernels) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (!g_grouped_v1 && down_sub8<TD>(L)) {

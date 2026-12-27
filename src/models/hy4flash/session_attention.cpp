@@ -22,7 +22,7 @@ int64_t Session::row_pos(int64_t pos0, int t) const {
 // Attention of layer `l` over R rows at pos0.. of the normed input xn_; the post-normed result goes to attn_. Steps of arows_ rows run
 // one after the other (each writes its rows' cache cells before it attends, so a row sees the rows before it), over the streams
 // offset to the step. With `fuse_hc`, each step fuses post_attention_norm + hc_post directly from attn_raw_ into Xn_.
-bool Session::attention(int l, int64_t pos0, int R, std::string& err, bool fuse_hc) {
+bool Session::attention(int l, int64_t pos0, int R, std::string& err, bool fuse_hc, [[maybe_unused]] const bk::HcPlainArgs* next) {
     q8_sc_reset();
     float *xn0 = xn_, *at0 = attn_;
     const int E = g_.n_embd;
@@ -33,10 +33,19 @@ bool Session::attention(int l, int64_t pos0, int R, std::string& err, bool fuse_
         xn_ = xn0 + (size_t) off * E;
         attn_ = at0 + (size_t) off * E;
         ok = attention_step(l, pos0 + off, nb, off / arows_, err, phases);
-        if (ok && fuse_hc)
-            add_norm_hc_post(attn_raw_, nullptr, F(l, "post_attention_norm.weight"), g_.rms_eps,
-                             X_ + (size_t) off * 4 * E, coef_ + (size_t) off * bk::kHcCoef, bk::kHcCoef,
-                             nb, E, Xn_ + (size_t) off * 4 * E, stream_);
+        if (!ok || !fuse_hc) continue;
+        const float* post = F(l, "post_attention_norm.weight");
+        float* x = X_ + (size_t) off * 4 * E;
+        float* out = Xn_ + (size_t) off * 4 * E;
+        float* coef = coef_ + (size_t) off * bk::kHcCoef;
+#if BASALT_CUDA_CC == 110
+        // Replace consumed attention inputs with the next sublayer's inputs, one step at a time.
+        if (next)
+            hc_post_mix_pre(attn_raw_, nullptr, post, x, F(l, "hc_ffn_fn.weight"), F(l, "hc_ffn_scale.weight"),
+                            F(l, "hc_ffn_base.weight"), F(l, "ffn_norm.weight"), *next, nb, coef, out, xn_, stream_);
+        else
+#endif
+            add_norm_hc_post(attn_raw_, nullptr, post, g_.rms_eps, x, coef, bk::kHcCoef, nb, E, out, stream_);
     }
     xn_ = xn0;
     attn_ = at0;
@@ -50,6 +59,7 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
     MlaArgs a = mla_args(H, swa ? g_.rope_base_swa : g_.rope_base);
     a.row = m_.cache_format();
     bool gate_done = false;
+    const DevTensor* wout = (phases & kOutput) ? T(l, "attn_output.weight") : nullptr;
 #if BASALT_CUDA_CC == 110
     namespace wa = basalt::prefill::w8a16;
     const int D = H * g_.v_dim, Q = H * g_.qk_dim;
@@ -59,7 +69,12 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
                             (group + (size_t) g_.q_lora * Q) * 2 <= gu_bytes_ && (size_t) D * E * 2 <= h_bytes_ &&
                             (size_t) arows_ * std::max({E, D, g_.q_lora}) * 2 <= q8_act_bytes_;
     auto* x16 = static_cast<uint16_t*>(mmq_xq_);
-    auto plane = [](const DevTensor* w, int n, float* y) { return wa::Plane{w->ptr, w->q8_planes_scales, n, y}; };
+    const bool group_heads = use_w8a16 && (phases & kAll) == kAll && bsegs_.empty() && wout->q8_planes &&
+                             E % 64 == 0 && !diag(l) && a.row == KvRow::Fp16 && H % 32 == 0;
+    uint16_t* nope = nullptr;
+    auto plane = [](const DevTensor* w, int n, float* y, uint16_t* prefix = nullptr) {
+        return wa::Plane{w->ptr, w->q8_planes_scales, n, y, prefix};
+    };
 #endif
     if (phases & kQuery) {
         quant_n(R);
@@ -75,7 +90,9 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
                             x16, w16, step == 0, stream_);
             gate_done = true;
             bk::rms_norm_rows(qa_, F(l, "attn_q_a_norm.weight"), qan_, R, g_.q_lora, g_.rms_eps, stream_);
-            wa::gemm_planes(qan_, R, g_.q_lora, {plane(wqb, Q, q_)}, x16, w16 + group, step == 0, stream_);
+            // The indexer reuses mmq_xq_ before k_b. Grouped v_b never needs vout_.
+            if (group_heads) nope = reinterpret_cast<uint16_t*>(vout_);
+            wa::gemm_planes(qan_, R, g_.q_lora, {plane(wqb, Q, q_, nope)}, x16, w16 + group, step == 0, stream_);
         } else
 #endif
         if (win(R) && q8p_pair(wqa, wkv)) {
@@ -158,10 +175,8 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
     // written and attended before the next (a row's cells and their order are the same: the bits are)
     const bool swa_steps = swa && !win(R) && R > kSwaStep && (phases & kCells) && (phases & kOutput) && !(phases & kTail);
     const float* kvn = F(l, "attn_kv_a_norm.weight");
-    const DevTensor* wout = T(l, "attn_output.weight");
 #if BASALT_CUDA_CC == 110
-    const bool grouped = use_w8a16 && bsegs_.empty() && gate_done && wout->q8_planes && E % 64 == 0 && !diag(l) &&
-                         a.row == KvRow::Fp16 && H % 32 == 0 && (phases & kAll) == kAll;
+    const bool grouped = group_heads && gate_done;
 #else
     constexpr bool grouped = false;
 #endif
@@ -225,9 +240,10 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
         auto* wv = wk + H * rank * a.nope;
         auto* qc = reinterpret_cast<uint16_t*>(qcur_);
         auto* ol = reinterpret_cast<uint16_t*>(olat_);
-        wa::pack(q_, x16, R * Q, stream_);
-        wa::gemm_grouped(x16, T(l, "attn_k_b.weight")->ptr, R, H, a.nope, rank, g_.qk_dim, kRowWidth,
-                         qc, wk, step == 0, a.scale, nullptr, stream_);
+        // Non-W8A16 query projections still produce a full FP32 row.
+        if (!nope) wa::pack(q_, x16, R * Q, stream_);
+        wa::gemm_grouped(nope ? nope : x16, T(l, "attn_k_b.weight")->ptr, R, H, a.nope, rank,
+                         nope ? a.nope : g_.qk_dim, kRowWidth, qc, wk, step == 0, a.scale, nullptr, stream_);
         const int chunk = swa ? kSwaStep : R;
         for (int off = 0; off < R; off += chunk) {
             RowSpans rs{meta_d_ + off, meta_d_ + arows_ + off};

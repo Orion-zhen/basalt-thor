@@ -133,6 +133,17 @@ void gather_tails(const Product& p, size_t tail_off, float* dst, void* stream) {
 }
 
 #if BASALT_CUDA_CC == 110
+void tile_experts(const uint8_t* const* experts, int n) {
+    constexpr int stripes = 3 * thor::Stripe::K / thor::Stripe::Rows;
+    for (int j = 0; j < n; j += kMaxExperts) {
+        const int count = std::min(n - j, kMaxExperts);
+        GemmArgs a{};
+        std::copy_n(experts + j, count, a.blob);
+        thor::tile_in_place<<<dim3(stripes, count), kThreads, sizeof(thor::Stripe)>>>(a);
+    }
+    ck(cudaGetLastError(), "tile experts");
+}
+
 template <bool GATHER, bool SWIGLU, bool FLAT = false, bool TWO = false> void launch(const GemmArgs& a, dim3 grid, cudaStream_t s) {
     static_assert(GATHER == SWIGLU);
     if constexpr (FLAT && TWO) {
@@ -190,7 +201,13 @@ void run(const Product& p, void* stream) {
         a.base = p.base; a.stride = p.stride; a.blobs = p.blobs; a.blk_off = p.blk_off; a.n = p.n; a.dst_ids = p.dst_ids;
         a.cg = p.gate_softcap; a.cu = p.up_softcap; a.swiglu_limit = p.swiglu_limit; a.gelu = p.gelu;
         const dim3 grid((unsigned) (p.w_rows / kRowsPerBlock), (unsigned) p.blocks, 1);
-#if BASALT_CUDA_CC != 110
+#if BASALT_CUDA_CC == 110
+        if (p.nvfp4_tiled) {
+            if (p.swiglu) thor::launch<true, true, true>(a, grid, (cudaStream_t) stream, thor::Tiled1536{});
+            else thor::launch<false, true, true>(a, grid, (cudaStream_t) stream, thor::Tiled1536{});
+            return;
+        }
+#else
         if (wide) {
             const dim3 grid256((unsigned) (p.w_rows / kRows256), (unsigned) p.blocks, 1);
             if (p.swiglu) launch256<true, true>(a, grid256, (cudaStream_t) stream);

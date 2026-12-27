@@ -6,6 +6,9 @@
 #pragma once
 
 #include "basalt/models/hy4flash/kv_row.hpp"
+#if BASALT_CUDA_CC == 110
+#include "basalt/kernels/mhc.hpp"
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -168,6 +171,14 @@ void swa_meta(const int32_t* pos0, int R, int window, int arows, int32_t* meta, 
 /// add_vectors, rms_norm_rows and hc_post bit for bit, whatever n_tokens.
 void add_norm_hc_post(const float* a, const float* b, const float* w, float eps, const float* x, const float* coef, int coef_stride,
                       int n_tokens, int E, float* out, void* stream);
+
+#if BASALT_CUDA_CC == 110
+// Identity HC at width 3072. Replace coef with the next sublayer's coefficients and write its normed input.
+// xn may reuse a (the MoE output).
+void hc_post_mix_pre(const float* a, const float* b, const float* post_w, const float* x, const float* fn,
+                     const float* scale, const float* base, const float* pre_w, kernels::HcPlainArgs hc,
+                     int rows, float* coef, float* out, float* xn, void* stream);
+#endif
 
 // ---- MoE ----------------------------------------------------------------------------------------------------------
 

@@ -222,9 +222,8 @@ int gemv_rows_log2(int rows, int nb, int n_tok, int cap) {
     return ltr;
 }
 
-// The tile bytes of the per-head products: small tiles keep more of a product's tiles in flight at once; the query
-// kernel's blocks are 512 threads (its cache rows need them) and take tiles of 64 rows.
-constexpr int kGemvThreads = 256, kGemvTile = 9216, kQueryTile = 13824;
+// Thor reuses the quantized activation across 32 v_b rows. The query kernel takes 64 rows per 512-thread block.
+constexpr int kGemvThreads = 256, kGemvTile = BASALT_CUDA_CC == 110 ? 32 * 16 * 34 : 9216, kQueryTile = 13824;
 // blockIdx.x = tile + head * tiles; NB: the Q8_0 blocks of a row
 template <int NB>
 __global__ void __launch_bounds__(kGemvThreads) heads_gemv_kernel(const uint8_t* __restrict__ w, const float* __restrict__ x, int x_head,
@@ -356,10 +355,10 @@ __device__ __forceinline__ int span_cell(const RowSpans& r, int ring, int t, int
 // workspace; the last of a (row, head group)'s chunks to finish merges them with the sink into o_lat, in chunk order (the
 // same bits whichever block is last). The counters return to zero.
 template <class R, int HB>
-__global__ void __launch_bounds__(mqa::kThreads) attend_kernel(const float* __restrict__ qcur, const uint8_t* __restrict__ cache, RowSpans r, int ring,
-                                                               const float* __restrict__ sinks, int heads, float scale, int max_ch,
-                                                               float* __restrict__ ml, float* __restrict__ op, int* __restrict__ counters,
-                                                               float* __restrict__ o_lat) {
+__global__ void __launch_bounds__(mqa::kThreads, BASALT_CUDA_CC == 110 && HB == 16 && std::is_same_v<R, RowF16> ? 2 : 0)
+attend_kernel(const float* __restrict__ qcur, const uint8_t* __restrict__ cache, RowSpans r, int ring,
+              const float* __restrict__ sinks, int heads, float scale, int max_ch,
+              float* __restrict__ ml, float* __restrict__ op, int* __restrict__ counters, float* __restrict__ o_lat) {
     constexpr int W = mqa::kLatent + 64;
     __shared__ float4 qs[HB * W / 4];
     static_assert(mqa::merge_scratch_floats(HB, kMaxChunks) <= HB * W, "the merge's scratch fits the query rows");

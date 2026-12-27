@@ -8,6 +8,9 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/ptx_async.cuh"
+#if BASALT_CUDA_CC == 110
+#include "basalt/kernels/nvfp4_tile.cuh"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -381,7 +384,7 @@ __global__ void __launch_bounds__(256) native_gu_rows2_kernel(const unsigned lon
 }
 
 #if BASALT_CUDA_CC == 110
-template<bool DOWN, int K>
+template<bool DOWN, int K, bool Tiled = false>
 __global__ void __launch_bounds__(256) native_nvfp4_rows2_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                 const int32_t* __restrict__ grp_start,
                                                                 const int32_t* __restrict__ n_groups,
@@ -399,29 +402,52 @@ __global__ void __launch_bounds__(256) native_nvfp4_rows2_kernel(const unsigned 
     const int r = is_up ? row - K : row;
     const size_t w_off = (DOWN ? L.down_off : is_up ? L.up_off : 0) + r * row_bytes;
     float* dst = is_up ? up : out;
-    __shared__ __align__(16) uint8_t weights[GU_ROWS][2 * row_bytes];
-    auto* wr = weights[threadIdx.x >> 5];
+    __shared__ __align__(16) uint8_t weights[rows * row_bytes];
+    __shared__ uint64_t ready;
+    auto* wr = weights + (r % rows) * row_bytes;
+    static_assert(!Tiled || (K == Nvfp4Tile::K && rows == Nvfp4Tile::Rows));
+    auto& tile = *reinterpret_cast<Nvfp4Tile*>(weights);
+    if (Tiled && threadIdx.x == 0) {
+        ptx::mbarrier_init(&ready, 1);
+        ptx::fence_proxy_async_cta();
+    }
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {
-        const auto* src = (const uint8_t*) grp_ptr[g] + w_off;
-        // Each warp streams its pair once, including the sub-block scales.
+        if constexpr (Tiled) {
+            if (threadIdx.x == 0) {
+                ptx::mbarrier_arrive_expect_tx(&ready, sizeof(tile));
+                ptx::bulk_g2s(&tile, (const uint8_t*) grp_ptr[g] + w_off, sizeof(tile), &ready);
+            }
+        } else {
+            const auto* src = (const uint8_t*) grp_ptr[g] + w_off;
 #pragma unroll
-        for (int i = 16 * lane; i < 2 * row_bytes; i += 32 * 16) ptx::cp_async_cg_16(wr + i, src + i);
-        ptx::cp_async_commit();
+            for (int i = 16 * lane; i < 2 * row_bytes; i += 32 * 16) ptx::cp_async_cg_16(wr + i, src + i);
+            ptx::cp_async_commit();
+        }
         if (DOWN && g == blockIdx.y) {
             pdl_wait();
             pdl_launch_dependents();
         }
         const float sc = expert_out_scale<40>(grp_ptr[g], L, DOWN ? 2 : is_up);
         const int end = grp_start[g + 1];
-        ptx::cp_async_wait<0>();
-        __syncwarp();
+        if constexpr (Tiled) {
+            __syncthreads();
+            ptx::mbarrier_wait(&ready, (g / gridDim.y) & 1);
+        } else {
+            ptx::cp_async_wait<0>();
+            __syncwarp();
+        }
         const auto dot = [&]<int N>(int e) {
             float s[N][2] = {};
 #pragma unroll
             for (int k = lane; k < K / F::qk * F::ipb; k += 32) {
                 const int kbx = k / F::ipb, iqs = k % F::ipb;
-                const auto w0 = S::load(wr, kbx, iqs);
-                const auto w1 = S::load(wr + row_bytes, kbx, iqs);
+                auto load = [&](int i) {
+                    if constexpr (!Tiled) return S::load(wr + i * row_bytes, kbx, iqs);
+                    const int tr = r % rows + i;
+                    const uint2 q = tile.block(tr, k);
+                    return S::W{{mx4_signed_pair(q.x), mx4_signed_pair(q.y)}, tile.scale(tr, k)};
+                };
+                const auto w0 = load(0), w1 = load(1);
 #pragma unroll
                 for (int c = 0; c < N; ++c) {
                     const int src = DOWN ? e + c : ent_idx[e + c];
@@ -440,7 +466,10 @@ __global__ void __launch_bounds__(256) native_nvfp4_rows2_kernel(const unsigned 
         int e = grp_start[g];
         for (; e + 1 < end; e += 2) dot.template operator()<2>(e);
         if (e < end) dot.template operator()<1>(e);
-        __syncwarp();
+        if constexpr (Tiled) {
+            ptx::fence_proxy_async_cta();
+            __syncthreads();
+        } else __syncwarp();
     }
 }
 #endif

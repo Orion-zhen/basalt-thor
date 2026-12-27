@@ -48,6 +48,7 @@ void Session::moe_prompt_fp4(int l, int tl, int R, const kernels::NativeExpertLa
     gu.dst_f16 = h16;
     gu.ld_dst = F;
     gu.two = true;
+    gu.nvfp4_tiled = el.nvfp4_tiled;
     fp4::run(gu, st);
 
     fp4::quantize_f16(h16, fp4_bounds_, fp4_tile_off_, NE, a4h, fp4_gsh_, F, F, np, st);
@@ -231,6 +232,7 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
         mmq::Product p;
         p.w = w_gu ? nullptr : blobs;
         p.w_ptrs = w_gu;
+        p.nvfp4_tiled = el.nvfp4_tiled;
         p.type = el.gu_type;
         p.w_rows = 2 * (int64_t) F;
         p.w_cols = L;
@@ -259,6 +261,7 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
         mmq::Product d;
         d.w = w_dn ? nullptr : (blobs + lay.down_off);
         d.w_ptrs = w_dn;
+        d.nvfp4_tiled = el.nvfp4_tiled;
         d.type = el.d_type;
         d.w_rows = L;
         d.w_cols = F;
@@ -716,7 +719,9 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     };
     const auto launch = [&](void* dev, int ng, int ne) {
         Plan* dp = (Plan*) dev;
-        kernels::native_expert_grouped_clamped(lay, g_.clamp_exp[(size_t) l], dp->ptr, dp->start, dp->ng, dp->dst, dp->tok, ng, ne,
+        auto layout = lay;
+        layout.nvfp4_tiled = el.nvfp4_tiled;
+        kernels::native_expert_grouped_clamped(layout, g_.clamp_exp[(size_t) l], dp->ptr, dp->start, dp->ng, dp->dst, dp->tok, ng, ne,
                                                act_buf, ex_scr_, ex_rows_, st);
     };
     // a v8 EXL3/STQ layer: one compact plan of all its rates travels in one wide put_words launch, and the grouped

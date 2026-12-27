@@ -2,6 +2,7 @@
 #pragma once
 
 #include "basalt/kernels/packed.cuh"
+#include "basalt/kernels/nvfp4_tile.cuh"
 #include "basalt/kernels/ptx_async.cuh"
 #include "basalt/kernels/tcgen05.cuh"
 
@@ -54,7 +55,9 @@ __device__ __forceinline__ void activations(Stage<Terms>& st, int kt, const uint
 // A TMA box covers two K128 stages. The next box can land while the CTA unpacks
 // the current one. Non-TMA products read the same 36-byte blocks directly.
 struct NoMaps {};
-struct Stream1536 { static constexpr int K = 1536; };
+using Stripe = kernels::Nvfp4Tile;
+struct Stream1536 { static constexpr int K = Stripe::K; };
+struct Tiled1536 : Stream1536 {};
 constexpr int kBoxBytes = kRowsPerBlock * tma::kStepBytes;
 
 template <bool Gate>
@@ -70,6 +73,25 @@ __device__ __forceinline__ void fetch(uint8_t* dst, const CUtensorMap* map, uint
 __device__ __forceinline__ unsigned scale_word(unsigned x) {
     const unsigned v = x & 0x7f7f7f7fu;
     return v & ~__vcmpeq4(v, 0x7f7f7f7fu);
+}
+
+// Each CTA owns the same rows before and after conversion. Leave the FP32 tail untouched.
+__global__ void tile_in_place(const __grid_constant__ GemmArgs a) {
+    extern __shared__ __align__(16) uint4 raw[];
+    auto* stripe = reinterpret_cast<Stripe*>(const_cast<uint8_t*>(a.blob[blockIdx.y])) + blockIdx.x;
+    for (int i = threadIdx.x; i < sizeof(Stripe) / sizeof(uint4); i += kThreads)
+        raw[i] = reinterpret_cast<const uint4*>(stripe)[i];
+    __syncthreads();
+    const auto* src = reinterpret_cast<const unsigned*>(raw);
+#pragma unroll
+    for (int i = threadIdx.x; i < Stripe::Rows * 24; i += kThreads) {
+        const int row = i / 24, k = i % 24;
+        *reinterpret_cast<unsigned*>(stripe->scales[row] + k * 4) = scale_word(src[i * 9]);
+    }
+    for (int i = threadIdx.x; i < Stripe::Rows * 24 * 8; i += kThreads) {
+        const int row = i / 192, k = i / 16 % 12;
+        *reinterpret_cast<unsigned*>(stripe->codes[k][row] + swz(row, i % 16 * 4)) = src[i + i / 8 + 1];
+    }
 }
 
 template <bool Gate, bool Tma, bool Async = false>
@@ -219,7 +241,8 @@ template <bool Gate, bool Flat, bool Two, class Args, class Maps>
 __global__ __launch_bounds__(kThreads, 2) void kernel(const __grid_constant__ Args a, const __grid_constant__ Maps maps) {
     constexpr bool Batch = std::is_same_v<Args, BatchGemmArgs>;
     constexpr bool Tma = std::is_same_v<Maps, tma::Maps>;
-    constexpr bool Stream = std::is_same_v<Maps, Stream1536>;
+    constexpr bool Stream = std::is_base_of_v<Stream1536, Maps>;
+    constexpr bool Tiled = std::is_same_v<Maps, Tiled1536>;
     constexpr int Terms = Two ? 2 : 1;
     const int tid = threadIdx.x;
     // Traverse all columns of a batch token block together while keeping large grids on x.
@@ -308,7 +331,17 @@ __global__ __launch_bounds__(kThreads, 2) void kernel(const __grid_constant__ Ar
         if (k < nkt) {
             auto& st = stage[k % kDepth];
             // Stream both operands into their MMA layout so two CTAs fit on an SM.
-            if constexpr (Stream) weights<Gate, false, true>(st.b, blob + a.w_off, rb, a.half, cols, k, true);
+            if constexpr (Tiled) {
+                const auto* w = reinterpret_cast<const Stripe*>(blob + a.w_off);
+                const auto& stripe = w[b_row<Gate>(rb, r, a.half) / Stripe::Rows];
+                kernels::ptx::cp_async_ca_4(&st.b.scale[h][tc::scale_index(r)], stripe.scales[r % Stripe::Rows] + k * 8 + h * 4);
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    const int row = tid / 4 + i * 64, lb = tid % 4 * 16;
+                    const auto& src = w[b_row<Gate>(rb, row, a.half) / Stripe::Rows];
+                    cp_async16(st.b.code + row * 64 + lb, src.codes[k][row % Stripe::Rows] + lb);
+                }
+            } else if constexpr (Stream) weights<Gate, false, true>(st.b, blob + a.w_off, rb, a.half, cols, k, true);
             if (!Stream || (r & ~15) < rows)
                 activations<Gate>(st, k, codes, scales, rr, Tma || (k + 1) * kKTile <= cols);
         }
@@ -348,6 +381,7 @@ __global__ __launch_bounds__(kThreads, 2) void kernel(const __grid_constant__ Ar
     }
     constexpr int Step = Tma ? 2 : 1;
     const int steps = nkt / Step;
+#pragma unroll (Stream ? kDepth : 1)
     for (int i = 0; i < steps; ++i) {
         const int kt = i * Step;
         const bool full = Tma || (kt + 1) * kKTile <= cols;
@@ -365,7 +399,7 @@ __global__ __launch_bounds__(kThreads, 2) void kernel(const __grid_constant__ Ar
                 weights<Gate, Tma>(stage[(kt + j) % kDepth].b, src, rb, a.half, cols, kt + j, full);
         }
         kernels::ptx::cp_async_wait<Tma ? 0 : kAhead>();
-        if constexpr (Stream) {
+        if constexpr (Stream && !Tiled) {
             auto& scale = stage[kt % kDepth].b.scale[h][tc::scale_index(r)];
             scale = scale_word(scale);
         }

@@ -45,6 +45,7 @@ struct ExpertLayer {
     /// v8: per-expert types, relative offsets inside the layer, and exact blob sizes. Empty for uniform layers.
     std::vector<int> expert_gu_type, expert_d_type;
     std::vector<uint64_t> expert_off, expert_bytes;
+    bool nvfp4_tiled = false;   ///< the card holds this layer in Nvfp4Tile stripes
 
     bool has_per_expert() const { return !expert_bytes.empty(); }
     int gu_type_of(int e) const { return has_per_expert() ? expert_gu_type[(size_t) e] : gu_type; }

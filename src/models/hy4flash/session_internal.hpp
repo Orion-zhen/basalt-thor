@@ -286,7 +286,7 @@ private:
     const Seg& seg_of(int t) const;
     int64_t row_pos(int64_t pos0, int t) const;
     const std::vector<int32_t>& row_hist(int t) const { return bsegs_.empty() ? hist_ : seg_of(t).s->hist_; }
-    bool attention(int l, int64_t pos0, int R, std::string& err, bool fuse_hc = false);
+    bool attention(int l, int64_t pos0, int R, std::string& err, bool fuse_hc, const bk::HcPlainArgs* next = nullptr);
 
     // The attention of R rows in three phases: the query and key products (kQuery: no position in them), the cache rows, the
     // cells each row attends and the indexer (kCells: the positions), the attention over them and the output (kOutput: no
