@@ -1,10 +1,10 @@
 // src/prefill/mx8_dense.cu - see include/basalt/prefill/mx8_dense.hpp.
 // The schedule is i8_gemm's (NInfer's row-scaled A8 TMA schedule, Apache-2.0: see THIRD_PARTY_LICENSES): one producer
-// warp streams TMA tiles through an mbarrier ring. One CTA per SM loops over the output tiles (tokens fastest),
+// warp streams TMA tiles through an mbarrier ring. Each CTA loops over the output tiles (tokens fastest),
 // so a tile's epilogue runs under the next tile's first loads.
 //
-// With tcgen05, four stages overlap TMA, weight repacking by eight consumer warps and 128 x 128 MMA. TMA
-// swizzles A. Repacking clears both codes and scales for 0xFF blocks so even large activations give zero.
+// With tcgen05, two stages per CTA let two CTAs share an SM. TMA swizzles A while the consumer warps
+// repack weights for 128 x 128 MMA. Repacking clears both codes and scales for 0xFF blocks.
 // The consumers load FP32 results directly from TMEM into the warp epilogues.
 // Other targets accumulate in registers as follows.
 //
@@ -47,7 +47,8 @@
 namespace basalt::prefill::mxfp8 {
 namespace {
 namespace ft = basalt::kernels::fp8_tma;
-constexpr int ST = BASALT_CUDA_CC == 110 ? 4 : 2;
+constexpr int ST = 2;
+constexpr int kBlocks = BASALT_CUDA_CC == 110 ? 2 : 1;
 constexpr int BR = 128, BK = 128;                     // weight rows, K per stage (one block)
 constexpr int BLK = 132;                              // sizeof(block_mxfp8)
 constexpr int BW = 144;                               // a weight row's bytes in a stage
@@ -73,7 +74,7 @@ struct Cfg {
     static constexpr int SMEM = ACT + WGT + sizeof(Scratch);
 #if BASALT_CUDA_CC == 110
     static constexpr int EMPTY_ARRIVALS = 1;   // tcgen05.commit releases the slot
-    static_assert(BT == 128 && NT == 256 + 32 && WGT % 1024 == 0 && SMEM <= 227 * 1024);
+    static_assert(BT == 128 && NT == 256 + 32 && WGT % 1024 == 0 && SMEM * kBlocks <= 227 * 1024);
 #else
     static constexpr int EMPTY_ARRIVALS = WT * WR;
     static_assert(SMEM <= 99 * 1024 && MR % 4 == 0 && WTOK % 16 == 0,
@@ -177,6 +178,7 @@ __device__ __forceinline__ void tc_product(const Args& p, Scratch& sm, const uns
     const int64_t sa0 = (int64_t) (tok0 + row) * p.k_tiles;
     const bool live = tid < BT && tok0 + row < p.ntok;
     unsigned next = live ? __ldg(scales + sa0) : 0u;
+#pragma unroll 4
     for (int kt = 0; kt < p.k_tiles; ++kt, ++n) {
         const int st = n % ST;
         const unsigned sfa = next;
@@ -515,7 +517,7 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
 }
 
 template <class C, bool RELU2 = false, bool PAIRS = false>
-__global__ void __launch_bounds__(C::NT, 1) dense_kernel(const __grid_constant__ Args p) {
+__global__ void __launch_bounds__(C::NT, kBlocks) dense_kernel(const __grid_constant__ Args p) {
     extern __shared__ __align__(1024) unsigned char raw[];
     dense_tiles<C, RELU2, PAIRS>(p, (int) blockIdx.x, (int) gridDim.x, raw);
 }
@@ -700,7 +702,7 @@ void launch(const DenseOut* outs, int n, int64_t cols, const void* act, int64_t 
     p.tiles = tiles * p.tok_tiles;
     // the group's activation codes a quarter of the L2, every token tile when they all fit
     p.group = kernels::tiles_per_group(p.tok_tiles, BT * cols, l2_bytes() / 4);
-    const int grid = std::min(p.tiles, sm_count());
+    const int grid = std::min(p.tiles, kBlocks * sm_count());
     dense_kernel<C, RELU2, PAIRS><<<(unsigned) grid, C::NT, C::SMEM, (cudaStream_t) stream>>>(p);
     ck(RELU2 ? "gemm_relu2_mxfp8" : (PAIRS ? "gemm_paired" : "gemm"));
 }

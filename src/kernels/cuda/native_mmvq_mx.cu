@@ -518,9 +518,9 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
         const MxDeviceInfo dev = device_info(s);
         if (dev.integrated && (n_in % 512 == 0) && (reinterpret_cast<uintptr_t>(w) & 15) == 0) {
             if (ct == 1) {
-                const dim3 grid8((unsigned) (n_out / 8), (unsigned) y_tiles);
-                launch_pdl(mx_mmvq_cpasync_kernel<1, 16, 3, 8>, grid8, dim3(512), 0, s, w, x, y, n_in, (int64_t) ld_y,
-                           ncols);
+                constexpr int rows = BASALT_CUDA_CC == 110 ? 16 : 8;
+                const dim3 g((unsigned) (n_out / rows), (unsigned) y_tiles);
+                launch_pdl(mx_mmvq_cpasync_kernel<1, 16, 3, rows>, g, dim3(512), 0, s, w, x, y, n_in, (int64_t) ld_y, ncols);
             } else if (ct == 2)
                 launch_pdl(mx_mmvq_cpasync_kernel<2, 16, 3, 16>, grid, dim3(512), 0, s, w, x, y, n_in, (int64_t) ld_y,
                            ncols);

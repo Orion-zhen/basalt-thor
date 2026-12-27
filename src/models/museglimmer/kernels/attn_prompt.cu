@@ -2,7 +2,8 @@
 // warps specialized: a producer stages each tile of keys and values with tensor copies (cp.async.bulk.tensor, a tile's
 // rows in a few copies) into a ring of stages, an mbarrier a stage full and one a stage free, and 7 consumer warps compute
 // without a block barrier a tile. With 32 fp16 keys, 12 warps normally compute, three a scheduler, and
-// the first lane issues the copies between its own tiles. Short prefetched reads have too few positions to fill those
+// the first lane issues the copies between its own tiles. On Thor, two more warps stage the expanded tiles and
+// issue 64-key QK (attn_prompt_sm110.cuh). Short prefetched reads have too few positions to fill those
 // warps, so a producer feeds up to two groups of three warps. A block takes the query heads of one key/value head over a run of
 // positions: its rows are (head, position) pairs, head-major, 16 a warp. Blocks are grouped by key/value head so concurrent
 // blocks share the same cache stream in L2. Long global quantized prompts dequantize the layer's cache once into a stream-ordered contiguous
@@ -12,6 +13,9 @@
 // base 2 (the hardware's ex2); a row's output is multiplied by sigmoid of its gate as it is stored.
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#if BASALT_CUDA_CC == 110
+#include "basalt/kernels/tcgen05_attention.cuh"
+#endif
 #include "kv_fp4.cuh"
 
 #include <cuda.h>
@@ -185,6 +189,10 @@ struct PromptArgs {
     int key_begin, key_end;   // absolute keys in this stage, [begin, end)
 };
 
+#if BASALT_CUDA_CC == 110
+#include "attn_prompt_sm110.cuh"
+#endif
+
 constexpr int kConsumers = 7;   // a block's computing warps; one more stages (fp16) or fetches and converts (int8, E4M3, NVFP4)
 constexpr int kSelfWarps = 12;  // or, over fp16 tiles of 32 keys, all of a block's warps compute and the first lane stages
 
@@ -204,10 +212,18 @@ struct Cfg {
     // The four-stage fp16 tile leaves room for a score and weight slot per group and stage.
     static constexpr bool kPipe = kDirect && kKeys == 32 && kStages == 4;
     static constexpr bool kSelf = kDirect && kKeys == 32 && !kPipe;
-    static constexpr int kCons = kPipe ? 2 : kSelf ? kSelfWarps : kConsumers;
     static constexpr int kRoles = kPipe ? 3 : 1;
-    static constexpr int kSlots = kPipe ? kCons * kStages : 0;
+#if BASALT_CUDA_CC == 110
+    using Pipe = thor::Pipe;
+    static constexpr bool kTc = kSelf;
+    static constexpr int kCons = kTc ? Pipe::Consumers : kPipe ? 2 : kConsumers;
+    static constexpr int kThreads = kTc ? Pipe::Threads : (kRoles * kCons + 1) * 32;
+#else
+    static constexpr bool kTc = false;
+    static constexpr int kCons = kPipe ? 2 : kSelf ? kSelfWarps : kConsumers;
     static constexpr int kThreads = (kRoles * kCons + (kSelf ? 0 : 1)) * 32;
+#endif
+    static constexpr int kSlots = kPipe ? kCons * kStages : 0;
     static constexpr int kStage = 2 * kKeys * HD * 2;   // bytes: a tile's keys then its values (fp16, swizzled)
     // a raw stage (int8, E4M3): the keys' codes, the values' codes, then (int8) each row's 16 bytes of scales
     // (NVFP4: a row's codes are HD / 2 bytes, and like int8 each row takes 16 bytes of scales: 8 a head)
@@ -217,7 +233,12 @@ struct Cfg {
     static constexpr int kRawAt = kStages * kStage;
     static constexpr int kTileAt = kRawAt + (kDirect ? 0 : kRawStages * kRaw);
     static constexpr int kBarAt = kTileAt + kSlots * sizeof(PromptTile);
-    static constexpr size_t smem() { return (size_t) kBarAt + (2 * kStages + kRawStages + 2 * kSlots) * 8; }   // then the barriers
+    static constexpr size_t smem() {
+#if BASALT_CUDA_CC == 110
+        if constexpr (kTc) return sizeof(Pipe);
+#endif
+        return (size_t) kBarAt + (2 * kStages + kRawStages + 2 * kSlots) * 8;
+    }
 };
 
 template <int KF, int kKeys, int kStages, int kRawStages, bool kSlabs>
@@ -262,7 +283,21 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
     if (kSlabs && kmax < begin) return;
     const SegKv cache = a.kv;
     const int t0 = (kSlabs ? begin : kmin) / kKeys, t1 = (kSlabs ? min(kmax, a.key_end - 1) : kmax) / kKeys;
-    if (tid == 0) {
+    int rlo[2], rhi[2], rrow[2], rhead[2];
+    bool rok[2];
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+        const int rr = wp * 16 + g + 8 * e;
+        rok[e] = rr < P * G;
+        rrow[e] = rok[e] ? first + rr % P : last;
+        rhead[e] = h * G + (rok[e] ? rr / P : 0);
+        const int p = (int) a.pos0 + rrow[e];
+        rhi[e] = p;
+        rlo[e] = W > 0 ? p - W + 1 : 0;
+    }
+    if constexpr (C::kTc) {
+        reinterpret_cast<typename C::Pipe*>(sm)->init(a, active, rrow, rhead);
+    } else if (tid == 0) {
         for (int s = 0; s < kStages; ++s) {
             bar_init(full + s, C::kDirect ? 1 : 32);
             bar_init(empty + s, kPipe ? active * 32 : active);
@@ -289,7 +324,12 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
         tma3(st + kKeys * HD * 2, &a.vmap, 0, h, c0, full + s);
         tma3(st + kKeys * HD * 2 + kKeys * 128, &a.vmap, 64, h, c0, full + s);
     };
-    if constexpr (C::kSelf) {
+    if constexpr (C::kTc) {
+        if (wp >= C::kCons) {
+            reinterpret_cast<typename C::Pipe*>(sm)->produce(a, h, active, t0, t1, cell0);
+            return;
+        }
+    } else if constexpr (C::kSelf) {
         if (tid == 0)
             for (int i = 0; i < kStages && t0 + i <= t1; ++i) stage_tile(i);
     } else if (wp == C::kCons && C::kDirect) {
@@ -366,27 +406,17 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
         return;
     }
     if (wp >= active) return;   // no rows: off the tensor pipe
-    int rlo[2], rhi[2], rrow[2], rhead[2];
-    bool rok[2];
-#pragma unroll
-    for (int e = 0; e < 2; ++e) {
-        const int rr = wp * 16 + g + 8 * e;
-        rok[e] = rr < P * G;
-        rrow[e] = rok[e] ? first + rr % P : last;
-        rhead[e] = h * G + (rok[e] ? rr / P : 0);
-        const int p = (int) a.pos0 + rrow[e];
-        rhi[e] = p;
-        rlo[e] = W > 0 ? p - W + 1 : 0;
-    }
     unsigned qf[KS][4];
+    if constexpr (!C::kTc) {
 #pragma unroll
-    for (int ks = 0; ks < KS; ++ks)
+        for (int ks = 0; ks < KS; ++ks)
 #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            const int e = r & 1, d = ks * 16 + 2 * t + (r >> 1) * 8;
-            const float2 v = *reinterpret_cast<const float2*>(a.q + ((size_t) rrow[e] * sh.n_head + rhead[e]) * HD + d);
-            qf[ks][r] = h2(v.x, v.y);
-        }
+            for (int r = 0; r < 4; ++r) {
+                const int e = r & 1, d = ks * 16 + 2 * t + (r >> 1) * 8;
+                const float2 v = *reinterpret_cast<const float2*>(a.q + ((size_t) rrow[e] * sh.n_head + rhead[e]) * HD + d);
+                qf[ks][r] = h2(v.x, v.y);
+            }
+    }
     float o[NT][4];
 #pragma unroll
     for (int i = 0; i < NT; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
@@ -462,18 +492,20 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
             mx = qmax(mx);
             const float mn = fmaxf(m[e], mx);
             const float corr = mn == -INFINITY ? 1.f : ex2(m[e] - mn);
+            // A finite shift makes ex2(-inf - shift) zero even on a fully masked first tile.
+            const float shift = C::kTc && mn == -INFINITY ? 0.f : mn;
             float sum = 0.f;
 #pragma unroll
             for (int nt = 0; nt < NK; ++nt)
 #pragma unroll
                 for (int c = 0; c < 2; ++c) {
-                    p[e][nt][c] = v[nt][c] == -INFINITY ? 0.f : ex2(v[nt][c] - mn);
+                    p[e][nt][c] = !C::kTc && v[nt][c] == -INFINITY ? 0.f : ex2(v[nt][c] - shift);
                     sum += p[e][nt][c];
                 }
             l[e] = l[e] * corr + sum;
             m[e] = mn;
             if constexpr (kPipe) gain[e] = corr;
-            else rescale(e, corr);
+            else if (!C::kTc || __any_sync(0xffffffffu, corr != 1.f)) rescale(e, corr);
         }
         if constexpr (kPipe) {
             result->gain[lane] = make_float2(gain[0], gain[1]);
@@ -487,7 +519,9 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
             else values(kb, pa, Vt);
         }
     };
-    if constexpr (kPipe) {
+    if constexpr (C::kTc) {
+        reinterpret_cast<typename C::Pipe*>(sm)->consume(t0, t1, soft_pv);
+    } else if constexpr (kPipe) {
         // Each intermediate has the lifetime of its KV stage. Refill waits for the last
         // value consumer, which in turn waits for the softmax and the score producer.
         const int role = (tid >> 5) % C::kRoles;
@@ -641,7 +675,7 @@ int shape(PromptArgs& a, int rows, int G, int warps) {
 template <int KF, int kKeys, int kStages, int kRawStages = 0, bool kSlabs = false, bool kPipe = false>
 void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
     using C = Cfg<KF, kKeys, kStages, kRawStages>;
-    static_assert(C::smem() <= 99 * 1024, "one block an SM");
+    static_assert(C::smem() <= (C::kTc ? 224 : 99) * 1024, "one block an SM");
     static_assert(kPipe == C::kPipe, "only a short read can use the four-stage fp16 tile");
     SegKv& kv = a.kv;
     const int64_t cb = kv_cell_bytes((KvType) KF, a.sh.n_kv, HD);   // cs 0: the cells side by side
@@ -767,7 +801,7 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     a.q = p.q, a.pos0 = p.pos0, a.gate = p.gate, a.ld_gate = p.ld_gate, a.sh = p.sh, a.kv = p.kv, a.out = p.out;
     const cudaStream_t st = (cudaStream_t) stream;
     constexpr int F16 = (int) KvType::F16, I8 = (int) KvType::I8, F8 = (int) KvType::F8, N4 = (int) KvType::N4;
-    const bool expand_fp16 = rows >= 128 && p.pos0 + rows >= 4096;
+    const bool expand_fp16 = p.expand_fp16(rows);
     if (p.kv_type == KvType::F16) {
         if (!try_launch_staged<F16, 48, 3>(p, a, rows, G, st)) launch<F16, 48, 3>(a, rows, G, st);
     } else if (p.kv_type == KvType::I8) {

@@ -224,6 +224,14 @@ struct AttnPrompt {
     size_t stage_state_bytes = 0;
     bool host_vmm = false;              ///< global KV backed in host NUMA VMM (gates raw staging)
     bool prefetched = false;            ///< the host prefix and tail are together in a packed device cache
+
+    bool expand_fp16(int rows) const {
+#if BASALT_CUDA_CC == 110
+        // A full 256-row chunk reuses the expanded KV across two waves of 192-query blocks.
+        if (kv_type == KvType::I8 && rows >= 256) return true;
+#endif
+        return rows >= 128 && pos0 + rows >= 4096;
+    }
 };
 void attn_prompt(const AttnPrompt& a, int rows, void* stream);
 

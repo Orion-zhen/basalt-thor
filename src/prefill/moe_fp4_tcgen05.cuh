@@ -2,6 +2,7 @@
 #pragma once
 
 #include "basalt/kernels/packed.cuh"
+#include "basalt/kernels/ptx_async.cuh"
 #include "basalt/kernels/tcgen05.cuh"
 
 #include <type_traits>
@@ -53,9 +54,7 @@ __device__ __forceinline__ void activations(Stage<Terms>& st, int kt, const uint
 // A TMA box covers two K128 stages. The next box can land while the CTA unpacks
 // the current one. Non-TMA products read the same 36-byte blocks directly.
 struct NoMaps {};
-struct Bulk1536 {
-    static constexpr int K = 1536, row_bytes = K / 64 * 36;
-};
+struct Stream1536 { static constexpr int K = 1536; };
 constexpr int kBoxBytes = kRowsPerBlock * tma::kStepBytes;
 
 template <bool Gate>
@@ -68,22 +67,12 @@ __device__ __forceinline__ void fetch(uint8_t* dst, const CUtensorMap* map, uint
                          (b ? half : 0) + rb * S::features, ready);
 }
 
-// A 1536-wide matrix fits a whole stripe of 128 rows beside the four activation stages.
-template <bool Gate>
-__device__ __forceinline__ void fetch_stripe(uint8_t* dst, const uint8_t* src, int rb, int half, uint64_t* ready) {
-    constexpr int rows = tma::Shape<Gate>::features, bytes = rows * Bulk1536::row_bytes;
-    tma::mbar_init(ready, 1);
-    tma::fence_reads();
-    tma::mbar_expect_tx(ready, kRowsPerBlock * Bulk1536::row_bytes);
-#pragma unroll
-    for (int r = 0; r < kRowsPerBlock; r += rows) {
-        const auto* p = src + b_row<Gate>(rb, r, half) * Bulk1536::row_bytes;
-        asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
-                     :: "r"(smem_addr(dst + r * Bulk1536::row_bytes)), "l"(p), "n"(bytes), "r"(smem_addr(ready)) : "memory");
-    }
+__device__ __forceinline__ unsigned scale_word(unsigned x) {
+    const unsigned v = x & 0x7f7f7f7fu;
+    return v & ~__vcmpeq4(v, 0x7f7f7f7fu);
 }
 
-template <bool Gate, bool Tma>
+template <bool Gate, bool Tma, bool Async = false>
 __device__ __forceinline__ void weights(Operand& b, const uint8_t* src, int rb, int half, int cols, int kt, bool full) {
     // The K256 TMA box strides by 36 words. Whole rows use eight lanes instead.
     constexpr int lanes = Tma ? 4 : 8;
@@ -100,16 +89,19 @@ __device__ __forceinline__ void weights(Operand& b, const uint8_t* src, int rb, 
 #pragma unroll
             for (int x = 0; x < 8; x += lanes) {
                 const int lb = (q + x) * 4;
-                *reinterpret_cast<unsigned*>(b.code + r * 64 + swz(r, h * 32 + lb)) =
-                    *reinterpret_cast<const unsigned*>(p + h * 36 + 4 + lb);
+                auto* dst = reinterpret_cast<unsigned*>(b.code + r * 64 + swz(r, h * 32 + lb));
+                const auto* word = reinterpret_cast<const unsigned*>(p + h * 36 + 4 + lb);
+                if constexpr (Async) kernels::ptx::cp_async_ca_4(dst, word);
+                else *dst = *word;
             }
         }
     }
     const int r = tid >> 1, h = tid & 1;
     if (Tma || full || !h) {
         const auto* p = src + (Tma ? r : b_row<Gate>(rb, r, half)) * stride + off + h * 36;
-        const unsigned v = *reinterpret_cast<const unsigned*>(p) & 0x7f7f7f7fu;
-        b.scale[h][tc::scale_index(r)] = v & ~__vcmpeq4(v, 0x7f7f7f7fu);
+        auto& scale = b.scale[h][tc::scale_index(r)];
+        if constexpr (Async) kernels::ptx::cp_async_ca_4(&scale, p);
+        else scale = scale_word(*reinterpret_cast<const unsigned*>(p));
     }
 }
 
@@ -227,13 +219,12 @@ template <bool Gate, bool Flat, bool Two, class Args, class Maps>
 __global__ __launch_bounds__(kThreads, 2) void kernel(const __grid_constant__ Args a, const __grid_constant__ Maps maps) {
     constexpr bool Batch = std::is_same_v<Args, BatchGemmArgs>;
     constexpr bool Tma = std::is_same_v<Maps, tma::Maps>;
-    constexpr bool Bulk = std::is_same_v<Maps, Bulk1536>;
-    constexpr bool Paired = Tma || Bulk;
+    constexpr bool Stream = std::is_same_v<Maps, Stream1536>;
     constexpr int Terms = Two ? 2 : 1;
     const int tid = threadIdx.x;
     // Traverse all columns of a batch token block together while keeping large grids on x.
     int j = blockIdx.z, tp = blockIdx.x, rb = blockIdx.y;
-    if constexpr (Batch || Bulk) {
+    if constexpr (Batch || Stream) {
         const int key = blockIdx.y * gridDim.x + blockIdx.x;
         tp = key / gridDim.y;
         rb = key % gridDim.y;
@@ -259,7 +250,7 @@ __global__ __launch_bounds__(kThreads, 2) void kernel(const __grid_constant__ Ar
             j = lo;
         }
         tp = y - a.blk_off[j];
-        if constexpr (Bulk) {
+        if constexpr (Stream) {
             // Schedule adjacent token blocks together to reuse each weight stripe in L2.
             if ((tp | 1) < a.blk_off[j + 1] - a.blk_off[j]) {
                 const int idx = (tp & 1) * gridDim.y + rb;
@@ -292,11 +283,8 @@ __global__ __launch_bounds__(kThreads, 2) void kernel(const __grid_constant__ Ar
             if (a.w_cols > tma::kStep) fetch<Gate>(boxes + kBoxBytes, map, ready + 1, 1, rb, a.half);
         }
     }
-    if constexpr (Bulk) {
-        if (tid == 0) fetch_stripe<Gate>(boxes, blob + a.w_off, rb, a.half, ready);
-    }
     if (tid < 32) tc::allocate(state);
-    const int cols = Bulk ? Bulk1536::K : a.w_cols;
+    const int cols = Stream ? Stream1536::K : a.w_cols;
     const int nkt = (cols + kKTile - 1) / kKTile;
     const int64_t tile0 = Gate ? 0 : a.tile_off[j] + kBlockTiles * tp;
     // Lane pairs load scales. For the gather, four lanes read a full 64-byte code row together.
@@ -317,12 +305,17 @@ __global__ __launch_bounds__(kThreads, 2) void kernel(const __grid_constant__ Ar
     }
     if (!h && r < rows) gs[r] = a.gs[tok];
     auto prefetch = [&](int k) {
-        if (k < nkt && (!Bulk || (r & ~15) < rows))
-            activations<Gate>(stage[k % kDepth], k, codes, scales, rr, Tma || (k + 1) * kKTile <= cols);
+        if (k < nkt) {
+            auto& st = stage[k % kDepth];
+            // Stream both operands into their MMA layout so two CTAs fit on an SM.
+            if constexpr (Stream) weights<Gate, false, true>(st.b, blob + a.w_off, rb, a.half, cols, k, true);
+            if (!Stream || (r & ~15) < rows)
+                activations<Gate>(st, k, codes, scales, rr, Tma || (k + 1) * kKTile <= cols);
+        }
         cp_commit();
     };
 #pragma unroll
-    for (int k = 0; k < (Paired ? kDepth : kAhead); ++k) prefetch(k);
+    for (int k = 0; k < (Tma ? kDepth : kAhead); ++k) prefetch(k);
     __syncthreads();
     if constexpr (Tma && !Gate) {
         // The full K chain fits in the four stages. Keep A while sweeping the output columns.
@@ -353,32 +346,35 @@ __global__ __launch_bounds__(kThreads, 2) void kernel(const __grid_constant__ Ar
             return;
         }
     }
-    if constexpr (Bulk) tma::mbar_wait(ready, 0);
-    constexpr int Step = Paired ? 2 : 1;
+    constexpr int Step = Tma ? 2 : 1;
     const int steps = nkt / Step;
     for (int i = 0; i < steps; ++i) {
         const int kt = i * Step;
         const bool full = Tma || (kt + 1) * kKTile <= cols;
-        const uint8_t* src = Bulk ? boxes : blob + a.w_off;
+        const uint8_t* src = blob + a.w_off;
         if constexpr (Tma) {
             const int slot = i & 1;
             if (tid == 0 && i && i + 1 < steps)
                 fetch<Gate>(boxes + (slot ^ 1) * kBoxBytes, map, ready + (slot ^ 1), i + 1, rb, a.half);
             tma::mbar_wait(ready + slot, (i / 2) & 1);
             src = boxes + slot * kBoxBytes;
-        } else if constexpr (!Bulk) {
-            prefetch(kt + kAhead);
-        }
+        } else prefetch(kt + kAhead);
+        if constexpr (!Stream) {
 #pragma unroll
-        for (int j = 0; j < Step; ++j)
-            weights<Gate && !Bulk, Tma>(stage[(kt + j) % kDepth].b, src, Bulk ? 0 : rb, a.half, cols, kt + j, full);
-        cp_wait<Paired ? 0 : kAhead>();
-        // Finish unpacking the current box and retire the previous MMA before refilling its two slots.
+            for (int j = 0; j < Step; ++j)
+                weights<Gate, Tma>(stage[(kt + j) % kDepth].b, src, rb, a.half, cols, kt + j, full);
+        }
+        kernels::ptx::cp_async_wait<Tma ? 0 : kAhead>();
+        if constexpr (Stream) {
+            auto& scale = stage[kt % kDepth].b.scale[h][tc::scale_index(r)];
+            scale = scale_word(scale);
+        }
+        // Retire the previous MMA before refilling its slots.
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         if (i) tc::wait(state, (i - 1) & 1);
         __syncthreads();
         if (tid == 0) issue<Step>(state, stage, kt, full);
-        if (Paired && i && kt + 2 < nkt) {
+        if (Tma && i && kt + 2 < nkt) {
             prefetch(kt + 2);
             prefetch(kt + 3);
         }
@@ -386,7 +382,7 @@ __global__ __launch_bounds__(kThreads, 2) void kernel(const __grid_constant__ Ar
     tc::wait(state, (steps - 1) & 1);
     if constexpr (Batch) {
         if (Gate || a.dst_bf16) return store16<Gate>(state, a, blob, gs, rb, row0, rows);
-    } else if constexpr (Bulk) {
+    } else if constexpr (Stream) {
         if (a.dst_f16 && !(a.ld_dst & 15) && !(reinterpret_cast<uintptr_t>(a.dst_f16) & 31))
             return store16<Gate>(state, a, blob, gs, rb, row0, rows);
     }
@@ -397,10 +393,9 @@ __global__ __launch_bounds__(kThreads, 2) void kernel(const __grid_constant__ Ar
 
 template <bool Gate, bool Flat, bool Two, class Args, class Maps = NoMaps>
 void launch(const Args& a, dim3 grid, cudaStream_t s, const Maps& maps = {}) {
-    constexpr bool bulk = std::is_same_v<Maps, Bulk1536>;
     constexpr int bytes = kDepth * sizeof(Stage<Two ? 2 : 1>) +
-                          (bulk ? kRowsPerBlock * Bulk1536::row_bytes : std::is_same_v<Maps, tma::Maps> ? 2 * kBoxBytes : 0);
-    static_assert(bytes >= 128 * 128 * sizeof(float) && bytes + 1024 <= 232448 / (bulk ? 1 : 2));
+                          (std::is_same_v<Maps, tma::Maps> ? 2 * kBoxBytes : 0);
+    static_assert(bytes >= 128 * 128 * sizeof(float) && bytes + 1024 <= 232448 / 2);
     static std::atomic<bool> configured[64];
     int dev = 0;
     ck(cudaGetDevice(&dev), "device");

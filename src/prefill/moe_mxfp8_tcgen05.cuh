@@ -10,27 +10,42 @@ __device__ __forceinline__ uint16_t pack4(unsigned x) {
 template <bool CM, bool Sectors>
 __device__ __forceinline__ void unpack_mx4(const uint8_t* src, int kt, int pitch, uint8_t* b, unsigned* sb) {
     const int tid = threadIdx.x, q = tid & 3;
+    if constexpr (!Sectors) {
+        // One lane separates a block's low and high nibbles into two eight-byte stores.
+#pragma unroll
+        for (int row = tid >> 2; row < kBR; row += 64) {
+            const int pad = (row * pitch + kt * kB4Row) & 15;
+            const auto* p = CM ? src + row * kB4CmRowStride : src + row * kB4RowStride + pad;
+            const int off = CM ? 4 + q * 16 : q * kB4Block;
+            const auto* w = reinterpret_cast<const unsigned*>(p + (off & ~3));
+            const unsigned sc = p[CM ? q : off];
+            const unsigned mask = sc == 255 ? 0 : 0x0f0f0f0fu;
+            reinterpret_cast<uint8_t*>(sb)[4 * tc05::scale_index(row) + q] = sc == 255 ? 0 : sc;
+            uint2 lo, hi;
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int shift = 8 * (q + 1);
+                const unsigned a = CM ? w[2 * i] : __funnelshift_rc(w[2 * i], w[2 * i + 1], shift);
+                const unsigned c = CM ? w[2 * i + 1] : __funnelshift_rc(w[2 * i + 1], w[2 * i + 2], shift);
+                const unsigned l = __byte_perm(a, c, 0x6420), h = __byte_perm(a, c, 0x7531);
+                (i ? lo.y : lo.x) = (l & mask) | ((h & mask) << 4);
+                (i ? hi.y : hi.x) = ((l >> 4) & mask) | (h & (mask << 4));
+            }
+            *reinterpret_cast<uint2*>(b + swa(row, 32 * q)) = lo;
+            *reinterpret_cast<uint2*>(b + swa(row, 32 * q + 16)) = hi;
+        }
+        return;
+    }
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int row = (tid >> 2) + 64 * (i >> 2), ks = i & 3;
-        unsigned lo, hi, sc;
-        if constexpr (Sectors) {
-            const int group = row >> 5;
-            sc = src[8192 + group * 128 + (row & 31) + ks * 32];
-            const auto* w = reinterpret_cast<const unsigned*>(src + group * 2048 + ks * 512 +
-                                                               32 * (q ^ ((group & 1) * 2)) + 4 * (row & 7));
-            const int perm = row & 8 ? 0x7632 : 0x5410;
-            lo = __byte_perm(w[0], w[32], perm) >> ((row & 16) >> 2);
-            hi = __byte_perm(w[64], w[96], perm) >> ((row & 16) >> 2);
-        } else {
-            const int pad = (row * pitch + kt * kB4Row) & 15;
-            const auto* p = CM ? src + row * kB4CmRowStride : src + row * kB4RowStride + pad;
-            sc = p[CM ? ks : ks * kB4Block];
-            const int off = (CM ? 4 + ks * 16 : ks * kB4Block + 1) + q * 4;
-            const auto* w = reinterpret_cast<const unsigned*>(p + (off & ~3));
-            lo = (off & 3) ? __funnelshift_r(w[0], w[1], (off & 3) * 8) : w[0];
-            hi = lo >> 4;
-        }
+        const int group = row >> 5;
+        const unsigned sc = src[8192 + group * 128 + (row & 31) + ks * 32];
+        const auto* w = reinterpret_cast<const unsigned*>(src + group * 2048 + ks * 512 +
+                                                          32 * (q ^ ((group & 1) * 2)) + 4 * (row & 7));
+        const int perm = row & 8 ? 0x7632 : 0x5410;
+        const unsigned lo = __byte_perm(w[0], w[32], perm) >> ((row & 16) >> 2);
+        const unsigned hi = __byte_perm(w[64], w[96], perm) >> ((row & 16) >> 2);
         if (q == 0) reinterpret_cast<uint8_t*>(sb)[4 * tc05::scale_index(row) + ks] = sc == 255 ? 0 : sc;
         *reinterpret_cast<uint16_t*>(b + swa(row, 32 * ks + q * 2)) = sc == 255 ? 0 : pack4(lo);
         *reinterpret_cast<uint16_t*>(b + swa(row, 32 * ks + 16 + q * 2)) = sc == 255 ? 0 : pack4(hi);

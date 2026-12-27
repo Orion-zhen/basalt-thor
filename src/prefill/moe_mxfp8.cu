@@ -327,8 +327,8 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
     constexpr int BStage = W4 ? kB4Stage : kBStage;
     uint8_t* as = smem + stage * AStage;
     uint8_t* bs = smem + NS * AStage + stage * BStage;
-    const int n_rows = ntiles * Tile;
     constexpr int staged = ACodeBytes / kBK;
+    const int n_rows = BASALT_CUDA_CC == 110 ? min(cnt - first, staged) : ntiles * Tile;
     static_assert(staged * 8 % kThreads == 0);
 #pragma unroll
     for (int j = 0; j < staged * 8 / kThreads; ++j) {

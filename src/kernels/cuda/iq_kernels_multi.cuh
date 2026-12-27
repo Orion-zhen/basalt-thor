@@ -7,6 +7,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/ptx_async.cuh"
 
 #include <cuda_runtime.h>
 
@@ -398,17 +399,22 @@ __global__ void __launch_bounds__(256) native_nvfp4_rows2_kernel(const unsigned 
     const int r = is_up ? row - K : row;
     const size_t w_off = (DOWN ? L.down_off : is_up ? L.up_off : 0) + r * row_bytes;
     float* dst = is_up ? up : out;
-    if constexpr (DOWN) {
-        const uint8_t* p = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + blockIdx.x * rows * row_bytes;
-        if (threadIdx.x * 128 < rows * row_bytes)
-            asm volatile("prefetch.global.L2 [%0];" ::"l"(p + threadIdx.x * 128));
-        pdl_wait();
-        pdl_launch_dependents();
-    }
+    __shared__ __align__(16) uint8_t weights[GU_ROWS][2 * row_bytes];
+    auto* wr = weights[threadIdx.x >> 5];
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {
-        const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
+        const auto* src = (const uint8_t*) grp_ptr[g] + w_off;
+        // Each warp streams its pair once, including the sub-block scales.
+#pragma unroll
+        for (int i = 16 * lane; i < 2 * row_bytes; i += 32 * 16) ptx::cp_async_cg_16(wr + i, src + i);
+        ptx::cp_async_commit();
+        if (DOWN && g == blockIdx.y) {
+            pdl_wait();
+            pdl_launch_dependents();
+        }
         const float sc = expert_out_scale<40>(grp_ptr[g], L, DOWN ? 2 : is_up);
         const int end = grp_start[g + 1];
+        ptx::cp_async_wait<0>();
+        __syncwarp();
         const auto dot = [&]<int N>(int e) {
             float s[N][2] = {};
 #pragma unroll
@@ -434,6 +440,7 @@ __global__ void __launch_bounds__(256) native_nvfp4_rows2_kernel(const unsigned 
         int e = grp_start[g];
         for (; e + 1 < end; e += 2) dot.template operator()<2>(e);
         if (e < end) dot.template operator()<1>(e);
+        __syncwarp();
     }
 }
 #endif
