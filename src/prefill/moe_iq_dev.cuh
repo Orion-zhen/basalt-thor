@@ -159,14 +159,15 @@ __device__ __forceinline__ void decode_subblock(const uint8_t* sm, uint32_t ro, 
 
 constexpr int kCodeStride = 144;      // 128 codes + 16 pad
 constexpr int kPrefetchDepth = 2;
-constexpr int kSmemMax = 99 * 1024;
 
 template <int WT> struct TileCfg {
     static constexpr int RB = block_bytes(WT);
     static constexpr bool P16 = per16(WT);
-    // Use 16-byte cp.async for all formats except IQ3_S (RB=110); SLOT=64 for IQ1_S (RB=50), 96 for IQ2_S/IQ2_XS grids.
-    static constexpr int CG = (WT == T_IQ3_S) ? 4 : 16;
-    static constexpr int SLOT = (WT == T_IQ2_S || WT == T_IQ2_XS) ? 96
+    // Thor can stage both IQ3_S buffers with 16-byte copies and a padded row stride.
+    static constexpr bool wide_iq3 = WT == T_IQ3_S && BASALT_CUDA_CC == 110;
+    static constexpr int kSmemMax = (wide_iq3 ? 128 : 99) * 1024;
+    static constexpr int CG = WT == T_IQ3_S && !wide_iq3 ? 4 : 16;
+    static constexpr int SLOT = wide_iq3 ? 144 : (WT == T_IQ2_S || WT == T_IQ2_XS) ? 96
                               : (RB + CG - 2 <= 64 ? 64 : (RB + CG - 2 <= 80 ? 80 : 112));
     static constexpr int NP = SLOT / CG;
     static constexpr int ACT_PARTS = 12;
