@@ -44,6 +44,44 @@
 namespace basalt::kernels {
 namespace {
 
+#if BASALT_CUDA_CC == 110
+// One warp shares each activation across two Q4_0 rows. Fold the four reference warps in order before warp_sum.
+constexpr int kQ40Steps = 5;
+template<int NC>
+__global__ void __launch_bounds__(128) native_q40_rows2_kernel(const Q40Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                                               float* __restrict__ y, int nb, int n_out) {
+    using F = SmallTraits<Q40Block, 4>;
+    const int row = blockIdx.x * 8 + 2 * (threadIdx.x / WARP), lane = threadIdx.x % WARP;
+    const Q40Block* p = w + std::size_t(row) * nb;
+    float sum[NC][2] = {};
+    pdl_wait();
+#pragma unroll
+    for (int v = 0; v < WARPS; ++v) {
+        float part[NC][2] = {};
+#pragma unroll
+        for (int i = 0; i < kQ40Steps; ++i) {
+            const int b = i * F::BPI + (v * WARP + lane) / F::T;
+            if (b >= nb) continue;
+#pragma unroll
+            for (int c = 0; c < NC; ++c)
+#pragma unroll
+                for (int r = 0; r < 2; ++r) part[c][r] += small_q8_dot(p + r * nb + b, x + c * nb + b, F::kqs(lane));
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+#pragma unroll
+            for (int r = 0; r < 2; ++r) sum[c][r] += part[c][r];
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c)
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const float s = warp_sum(sum[c][r]);
+            if (lane == 0) y[std::size_t(c) * n_out + row + r] = s;
+        }
+}
+#endif
+
 // ---------------------------------------------------------------- Q6_K columns on short rows (exact layout)
 // With few blocks per row the exact layout's one-row block does little work per launch slot and its threads reload the
 // columns' q8_1 words for every row.  Here a block stages the columns once, per lane as {u0, u1, d8_0, d8_1} (the words
@@ -188,6 +226,15 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
         launch_pdl(native_mmvq_multi_kernel<F, NCOLS, NW, 2>, dim3(blocks), dim3(WARP, NW), 0, s, w, x, y, n_in, n_out);
         return;
     }
+#if BASALT_CUDA_CC == 110
+    if constexpr (std::is_same_v<F, SmallTraits<Q40Block, 4>>) {
+        const int nb = n_in / F::DIV;
+        if (nb >= F::BPI && nb <= kQ40Steps * F::BPI && n_out >= 2048 && n_out % 8 == 0) {
+            launch_pdl(native_q40_rows2_kernel<NCOLS>, dim3(unsigned(n_out / 8)), dim3(128), 0, s, w, x, y, nb, n_out);
+            return;
+        }
+    }
+#endif
     if constexpr (std::is_same_v<F, Q6KTraits>) {
         if (launch_q6_k_staged<NCOLS>(weights, x_q8_1, y, n_in, n_out, s)) return;
     }

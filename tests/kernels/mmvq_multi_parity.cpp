@@ -69,6 +69,7 @@ struct Case {
 // the types a head or a projection can have in this model
 const Case CASES[] = {
     {"Q4_0", 2, 2048, 512, 32, 18, {0, -1}},          // Q40Block: half d
+    {"Q4_0 down", 2, 9216, 3072, 32, 18, {0, -1}},
     {"Q8_0", 8, 2048, 512, 32, 34, {0, -1}},          // Q80Block: half d
     {"Q4_K", 12, 2048, 512, 256, 144, {0, 2}},        // Q4KBlock: half2 dm
     {"Q5_K", 13, 2048, 512, 256, 176, {0, 2}},        // Q5KBlock: half2 dm
@@ -441,7 +442,7 @@ struct Q80Geom {
     int n_in, n_out;
 };
 const Q80Geom Q80_GEOMS[] = {{2560, 12288}, {2560, 40525}, {6144, 2560}, {2560, 512}, {2560, 2048}, {512, 640},
-                            {992, 7}, {1024, 130}, {2560, 1}};
+                            {128, 120832}, {96, 127}, {992, 7}, {1024, 130}, {2560, 1}};
 
 double half_to_double(uint16_t h) {
     const int e = (h >> 10) & 31, m = h & 1023;

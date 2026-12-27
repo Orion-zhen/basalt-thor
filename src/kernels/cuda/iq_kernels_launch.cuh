@@ -223,7 +223,7 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
         }
 #if BASALT_CUDA_CC == 110
         if (L.nvfp4_tiled) {
-            native_nvfp4_rows2_kernel<false, 1536, true><<<dim3(grid.x / 2, grid.y), 256, 0, s>>>(
+            native_nvfp4_rows2_kernel<false, 1536, true><<<dim3(1, grid.y, grid.x / 2), 256, 0, s>>>(
                 grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             return;
         }
@@ -295,7 +295,7 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
 #if BASALT_CUDA_CC == 110
     if constexpr (TD == 40) {
         if (L.nvfp4_tiled) {
-            const dim3 g2(grid.x / 2, grid.y);
+            const dim3 g2(1, grid.y, grid.x / 2);
             auto k = native_nvfp4_rows2_kernel<true, 1536, true>;
             if (dep) launch_dependent(k, g2, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (float*) nullptr);
             else k<<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, nullptr);

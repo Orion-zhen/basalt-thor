@@ -302,34 +302,38 @@ __device__ __forceinline__ uint4 i8_stream16(const void* p) {
 }
 
 #if BASALT_CUDA_CC == 110
-// Thor: four rows per warp. Each lane pair owns one chain, so only the integer dot needs a shuffle inside the loop.
+// Thor: one warp per block. Each chain uses a lane pair for 1-3 columns and a single lane for 4-8.
 template<int NC>
-__global__ void __launch_bounds__(128) native_q8p_pair_kernel(Q8Planes w, SegArgs a, int n_in, float softcap) {
+__global__ void __launch_bounds__(32) native_q8p_dp4a_kernel(Q8Planes w, SegArgs a, int n_in, float softcap) {
     const SegPick p = seg_pick(a, int(blockIdx.x));
-    const int lane = threadIdx.x & 7, row = 16 * p.bx + int(threadIdx.x >> 3);
+    constexpr int L = NC <= 3 ? 2 : 1;
+    const int lane = threadIdx.x % (4 * L), row = (8 / L) * p.bx + int(threadIdx.x / (4 * L));
     const int r = p.row0 + min(row, p.n_out - 1), nb = n_in / 32;
-    const int8_t* wr = w.codes + (size_t) r * n_in + 16 * lane;
-    const half* ws = w.scales + (size_t) r * nb + (lane >> 1);
+    const int8_t* wr = w.codes + (size_t) r * n_in + (32 / L) * lane;
+    const half* ws = w.scales + (size_t) r * nb + lane / L;
     pdl_launch_dependents();
     pdl_wait();
     float acc[NC] = {};
-#pragma unroll 4
+#pragma unroll (NC <= 3 ? 4 : 1)
     for (int kb = 0; kb < nb; kb += 4) {
         const uint4 v = i8_stream16(wr + kb * 32);
+        uint4 hi;
+        if constexpr (L == 1) hi = i8_stream16(wr + kb * 32 + 16);
         const float dw = __half2float(__ldg(ws + kb));
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
-            const Q81Block& xb = p.x[c * nb + kb + (lane >> 1)];
-            const int* u = reinterpret_cast<const int*>(xb.qs) + 4 * (lane & 1);
+            const Q81Block& xb = p.x[c * nb + kb + lane / L];
+            const int* u = reinterpret_cast<const int*>(xb.qs) + 4 * (lane % L);
             int d = DP4A(int(v.x), u[0], DP4A(int(v.y), u[1], DP4A(int(v.z), u[2], DP4A(int(v.w), u[3], 0))));
-            d += __shfl_xor_sync(0xffffffffu, d, 1);
+            if constexpr (L == 2) d += __shfl_xor_sync(0xffffffffu, d, 1);
+            else d = DP4A(int(hi.x), u[4], DP4A(int(hi.y), u[5], DP4A(int(hi.z), u[6], DP4A(int(hi.w), u[7], d))));
             acc[c] = fmaf(__fmul_rn(dw, __low2float(xb.ds)), float(d), acc[c]);
         }
     }
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
-        const float s01 = __fadd_rn(acc[c], __shfl_down_sync(0xffffffffu, acc[c], 2));
-        const float s23 = __shfl_down_sync(0xffffffffu, s01, 4);
+        const float s01 = __fadd_rn(acc[c], __shfl_down_sync(0xffffffffu, acc[c], L));
+        const float s23 = __shfl_down_sync(0xffffffffu, s01, 2 * L);
         if (lane == 0 && row < p.n_out) p.y[(size_t) c * p.n_out + row] = qc_out(__fadd_rn(s01, s23), softcap);
     }
 }
@@ -466,11 +470,12 @@ void launch_q8p_chain(const Q8Planes* w, const int* row0, const int* n_out, cons
     }
     int rows = gemv ? 4 : ncols <= 16 ? 32 : shape == 0 ? 128 : shape == 3 ? 32 : 64;
 #if BASALT_CUDA_CC == 110
-    // The lane pairs need enough rows to fill the SMs, especially against the 32 x 8 tile at four columns.
-    if (ncols >= 2 && ncols <= 4 && w[0].scales && ((uintptr_t) w[0].codes & 15) == 0) {
+    bool dp4a = false;
+    if (ncols <= 8 && w[0].scales && ((uintptr_t) w[0].codes & 15) == 0) {
         int m = 0;
         for (int i = 0; i < n_seg; ++i) m += n_out[i];
-        if (m >= (ncols == 4 ? 3072 : 1024)) rows = 16;
+        dp4a = m >= (ncols <= 4 ? 1024 : 3072);
+        if (dp4a) rows = ncols <= 3 ? 4 : 8;
     }
 #endif
     SegArgs a{};
@@ -491,11 +496,19 @@ void launch_q8p_chain(const Q8Planes* w, const int* row0, const int* n_out, cons
     }
     if (gemv && !one) throw std::invalid_argument("native MMVQ: the four-row blocks take one matrix's segments");
 #if BASALT_CUDA_CC == 110
-    if (rows == 16) {
+    if (dp4a) {
+        const auto launch = [&]<int NC>() {
+            launch_pdl(native_q8p_dp4a_kernel<NC>, dim3(unsigned(end)), dim3(32), 0, s, w[0], a, n_in, softcap);
+        };
         switch (ncols) {
-        case 2: launch_pdl(native_q8p_pair_kernel<2>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;
-        case 3: launch_pdl(native_q8p_pair_kernel<3>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;
-        default: launch_pdl(native_q8p_pair_kernel<4>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;
+        case 1: launch.operator()<1>(); break;
+        case 2: launch.operator()<2>(); break;
+        case 3: launch.operator()<3>(); break;
+        case 4: launch.operator()<4>(); break;
+        case 5: launch.operator()<5>(); break;
+        case 6: launch.operator()<6>(); break;
+        case 7: launch.operator()<7>(); break;
+        case 8: launch.operator()<8>(); break;
         }
         return;
     }

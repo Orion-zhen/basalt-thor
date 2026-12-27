@@ -286,6 +286,15 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
     const dim3 threads(WARP, WARPS);
+#if BASALT_CUDA_CC == 110
+    if constexpr (std::is_same_v<Weight, Q80Block>) {
+        if (n_in <= 128) {
+            launch_pdl(native_q80_short_kernel, dim3((unsigned(n_out) + 7) / 8), dim3(128), 0, s, w, x, y, n_in / 32, n_out);
+            launch_check();
+            return;
+        }
+    }
+#endif
     if (n_in / 32 < 2 * WARPS * WARP / Qi) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         if constexpr (std::is_same_v<Weight, Q80Block>)

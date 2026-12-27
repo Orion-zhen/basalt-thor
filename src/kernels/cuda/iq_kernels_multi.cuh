@@ -397,7 +397,8 @@ __global__ void __launch_bounds__(256) native_nvfp4_rows2_kernel(const unsigned 
     const int ng = *n_groups;
     if (!DOWN && ng <= (int) gridDim.y) pdl_launch_dependents();
     if (blockIdx.y >= ng) return;
-    const int row = blockIdx.x * rows + 2 * (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    // Interleave tiled experts so a group with several tokens doesn't stall a whole wave of blocks.
+    const int row = (Tiled ? blockIdx.z : blockIdx.x) * rows + 2 * (threadIdx.x >> 5), lane = threadIdx.x & 31;
     const bool is_up = !DOWN && row >= K;
     const int r = is_up ? row - K : row;
     const size_t w_off = (DOWN ? L.down_off : is_up ? L.up_off : 0) + r * row_bytes;

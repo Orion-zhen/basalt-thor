@@ -2,6 +2,7 @@
 // products, the query and cache-row preparation, and the attention over the shared latent with a per-head sink. A row's
 // result does not depend on the other rows or on how many there are.
 #include "basalt/kernels/mma_f16.cuh"
+#include "basalt/kernels/ptx_async.cuh"
 #include "basalt/models/hy4flash/kernels.hpp"
 #include "mla_rows.cuh"
 #if BASALT_CUDA_CC == 110
@@ -141,8 +142,11 @@ __device__ __forceinline__ void gemv_tile(const uint8_t* __restrict__ w, const f
 #pragma unroll
     for (int k = 0; k < kPieces; ++k) {
         const int i = k * NT + tid;
-        if (i < n16) v[k] = __ldcs(src + i);
+        if (i >= n16) continue;
+        if constexpr (BASALT_CUDA_CC == 110) kernels::ptx::cp_async_cg_16(dst + i, src + i);
+        else v[k] = __ldcs(src + i);
     }
+    if constexpr (BASALT_CUDA_CC == 110) kernels::ptx::cp_async_commit();
     // the activation's q8_1 blocks, a warp each: four blocks' loads in flight before the first is rounded
     for (int p0 = tid >> 5; p0 < n_tok * nb; p0 += 4 * (NT / 32)) {
         float v[4];
@@ -155,19 +159,25 @@ __device__ __forceinline__ void gemv_tile(const uint8_t* __restrict__ w, const f
         for (int k = 0; k < 4; ++k) {
             const int p = p0 + k * (NT / 32);
             if (p >= n_tok * nb) break;   // the same for the whole warp
-            const float amax = warp_max(fabsf(v[k]));
+            const float amax = BASALT_CUDA_CC == 110 ? __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(fabsf(v[k]))))
+                                                     : warp_max(fabsf(v[k]));
             const float d = amax / 127.f;
             const float id = d != 0.f ? 1.f / d : 0.f;
             xq[p * 32 + lane] = (int8_t) __float2int_rn(roundf(v[k] * id));
             if (lane == 0) xd[p] = d;
         }
     }
+    if constexpr (BASALT_CUDA_CC == 110) kernels::ptx::cp_async_wait<0>();
+    else {
 #pragma unroll
-    for (int k = 0; k < kPieces; ++k) {
-        const int i = k * NT + tid;
-        if (i < n16) dst[i] = v[k];
+        for (int k = 0; k < kPieces; ++k) {
+            const int i = k * NT + tid;
+            if (i < n16) dst[i] = v[k];
+        }
     }
     __syncthreads();
+    // With 16 blocks per row, spread each column of pd and ps across all 32 banks for the ordered sum.
+    const auto column = [](int r, int b) { return BASALT_CUDA_CC == 110 && NB == 16 ? b ^ ((r >> 1) & 15) : b; };
     // each (row, block) for every token: the exact integer sum and d_w * d. A block's codes are read once, as the aligned
     // words that hold them (an even block's codes start 2 bytes into a word, an odd block's at a word)
     for (int i = tid; i < tr * nb; i += NT) {
@@ -193,7 +203,7 @@ __device__ __forceinline__ void gemv_tile(const uint8_t* __restrict__ w, const f
             s = __dp4a(c[5], a1.y, s);
             s = __dp4a(c[6], a1.z, s);
             s = __dp4a(c[7], a1.w, s);
-            const int o = (t * tr + i / nb) * nb + b;
+            const int o = (t * tr + i / nb) * nb + column(i / nb, b);
             pd[o] = dw * xd[t * nb + b];
             ps[o] = (float) s;
         }
@@ -206,7 +216,7 @@ __device__ __forceinline__ void gemv_tile(const uint8_t* __restrict__ w, const f
         const float* q = ps + (t * tr + r) * nb;
         float acc = 0.f;
 #pragma unroll
-        for (int b = 0; b < nb; ++b) acc = fmaf(p[b], q[b], acc);
+        for (int b = 0; b < nb; ++b) acc = fmaf(p[column(r, b)], q[column(r, b)], acc);
         y[(size_t) t * y_tok + (size_t) h * y_head + r0 + r] = acc;
     }
 }
@@ -223,7 +233,8 @@ int gemv_rows_log2(int rows, int nb, int n_tok, int cap) {
 }
 
 // Thor reuses the quantized activation across 32 v_b rows. The query kernel takes 64 rows per 512-thread block.
-constexpr int kGemvThreads = 256, kGemvTile = BASALT_CUDA_CC == 110 ? 32 * 16 * 34 : 9216, kQueryTile = 13824;
+constexpr int kGemvThreads = BASALT_CUDA_CC == 110 ? 512 : 256;
+constexpr int kGemvTile = BASALT_CUDA_CC == 110 ? 32 * 16 * 34 : 9216, kQueryTile = 13824;
 // blockIdx.x = tile + head * tiles; NB: the Q8_0 blocks of a row
 template <int NB>
 __global__ void __launch_bounds__(kGemvThreads) heads_gemv_kernel(const uint8_t* __restrict__ w, const float* __restrict__ x, int x_head,
@@ -351,11 +362,14 @@ __device__ __forceinline__ int span_cell(const RowSpans& r, int ring, int t, int
     return ring ? (first + j) % ring : first + j;
 }
 
+// Thor FP16 merges one head per block in a separate launch instead of making the last chunk merge the whole group.
+template <class R> constexpr bool kSplitMerge = BASALT_CUDA_CC == 110 && std::is_same_v<R, RowF16>;
+
 // A block per (chunk of mqa::kChunk cells, HB heads, row): the chunk's scores, softmax statistics and weighted sum into the
 // workspace; the last of a (row, head group)'s chunks to finish merges them with the sink into o_lat, in chunk order (the
 // same bits whichever block is last). The counters return to zero.
 template <class R, int HB>
-__global__ void __launch_bounds__(mqa::kThreads, BASALT_CUDA_CC == 110 && HB == 16 && std::is_same_v<R, RowF16> ? 2 : 0)
+__global__ void __launch_bounds__(mqa::kThreads, kSplitMerge<R> && HB == 16 ? 2 : 0)
 attend_kernel(const float* __restrict__ qcur, const uint8_t* __restrict__ cache, RowSpans r, int ring,
               const float* __restrict__ sinks, int heads, float scale, int max_ch,
               float* __restrict__ ml, float* __restrict__ op, int* __restrict__ counters, float* __restrict__ o_lat) {
@@ -395,6 +409,7 @@ attend_kernel(const float* __restrict__ qcur, const uint8_t* __restrict__ cache,
         m[0] = -INFINITY;
         m[1] = 0.f;
     }
+    if constexpr (kSplitMerge<R>) return;
     __threadfence();
     __syncthreads();
     if (tid == 0) {
@@ -411,6 +426,15 @@ attend_kernel(const float* __restrict__ qcur, const uint8_t* __restrict__ cache,
                          reinterpret_cast<float*>(qs), o);
 #pragma unroll
     for (int h = 0; h < HB; ++h) reinterpret_cast<float2*>(o_lat + ((size_t) t * heads + head0 + h) * mqa::kLatent)[tid] = o[h];
+}
+
+__global__ void merge_heads_kernel(const float* ml, const float* op, const int* counts, int max_ch, const float* sinks, float* o_lat) {
+    const int h = blockIdx.x, t = blockIdx.y;
+    const size_t i = (size_t) t * gridDim.x + h;
+    const int n_ch = max(1, (counts[t] + mqa::kChunk - 1) / mqa::kChunk);
+    float2 o[1];
+    mqa::merge<1, false>(op + i * max_ch * mqa::kLatent, 0, ml + i * max_ch * 2, 0, n_ch, sinks + h, nullptr, o);
+    reinterpret_cast<float2*>(o_lat + i * mqa::kLatent)[threadIdx.x] = o[0];
 }
 
 // ---- tensor-core attention over an FP16 or packed cache ------------------------------------------------------------------------
@@ -779,6 +803,8 @@ void attend_impl(const float* qcur, const C* cache, const RowSpans& r, int n_tok
         else
             attend_kernel<R, 16><<<dim3(max_ch, a.heads / 16, T), mqa::kThreads, 0, st>>>(q, (const uint8_t*) cache, rt, ring, sinks, a.heads, a.scale,
                                                                                           max_ch, ml, op, counters, o);
+        if constexpr (kSplitMerge<R>)
+            merge_heads_kernel<<<dim3(a.heads, T), mqa::kThreads, 0, st>>>(ml, op, rt.counts, max_ch, sinks, o);
     }
     if (!stream) cudaStreamSynchronize(nullptr);
 }

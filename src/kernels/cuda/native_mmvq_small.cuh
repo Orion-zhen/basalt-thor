@@ -183,6 +183,20 @@ __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
 }
 
 
+#if BASALT_CUDA_CC == 110
+// Up to four Q8_0 blocks fit in half a warp. The omitted butterfly steps only add zeros.
+__global__ void native_q80_short_kernel(const Q80Block* w, const Q81Block* x, float* y, int nb, int n_out) {
+    const int row = blockIdx.x * 8 + threadIdx.x / 16, lane = threadIdx.x % 16, b = lane / 4;
+    pdl_launch_dependents();
+    pdl_wait();
+    float sum = 0.f;
+    if (row < n_out && b < nb) sum += small_q8_dot_s<false>(w + (size_t) row * nb + b, x + b, 2 * (lane % 4));
+#pragma unroll
+    for (int d = 8; d; d >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, d);
+    if (lane == 0 && row < n_out) y[row] = sum;
+}
+#endif
+
 // The Q8_0 one-column kernel: the same per-row arithmetic as native_small_mmvq_kernel, with the first weight blocks
 // loaded before pdl_wait (weights are constant) and the dependents let in at the start, so the launch overlaps the
 // previous kernel's tail. Plain launches run it unchanged. Stream: the weights are read cache-streaming.
