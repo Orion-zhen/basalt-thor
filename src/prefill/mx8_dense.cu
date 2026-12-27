@@ -3,9 +3,9 @@
 // warp streams TMA tiles through an mbarrier ring. One CTA per SM loops over the output tiles (tokens fastest),
 // so a tile's epilogue runs under the next tile's first loads.
 //
-// With tcgen05, three stages overlap TMA, weight repacking by eight consumer warps and 128 x 128 MMA. TMA
+// With tcgen05, four stages overlap TMA, weight repacking by eight consumer warps and 128 x 128 MMA. TMA
 // swizzles A. Repacking clears both codes and scales for 0xFF blocks so even large activations give zero.
-// The FP32 chain stays in TMEM until the consumers drain it into the same warp epilogues.
+// The consumers load FP32 results directly from TMEM into the warp epilogues.
 // Other targets accumulate in registers as follows.
 //
 // The weights stay in the pack's 132-byte blocks. A tiled TMA box must start on a 16-byte boundary of the row, and block
@@ -25,6 +25,7 @@
 #include "basalt/prefill/mx8_dense.hpp"
 
 #include "basalt/kernels/fp8_tma/common.cuh"
+#include "basalt/kernels/gemm_tiles.cuh"
 #if BASALT_CUDA_CC == 110
 #include "basalt/kernels/tcgen05.cuh"
 #endif
@@ -46,7 +47,7 @@
 namespace basalt::prefill::mxfp8 {
 namespace {
 namespace ft = basalt::kernels::fp8_tma;
-constexpr int ST = BASALT_CUDA_CC == 110 ? 3 : 2;
+constexpr int ST = BASALT_CUDA_CC == 110 ? 4 : 2;
 constexpr int BR = 128, BK = 128;                     // weight rows, K per stage (one block)
 constexpr int BLK = 132;                              // sizeof(block_mxfp8)
 constexpr int BW = 144;                               // a weight row's bytes in a stage
@@ -56,7 +57,6 @@ struct Scratch {
 #if BASALT_CUDA_CC == 110
     unsigned char b[ST][BR * BK];   // starts at the end of the two 1024-byte-aligned TMA rings
     unsigned sa[ST][128], sb[ST][BR];
-    float out[128 * BR];
     kernels::tc05::State mma;
 #endif
     std::uint64_t full[ST], empty[ST];
@@ -193,9 +193,7 @@ __device__ __forceinline__ void tc_product(const Args& p, Scratch& sm, const uns
     }
     // The last commit covers all preceding MMAs, even across ring wraparound.
     ft::cta_mbarrier_wait(sm.empty + (n - 1) % ST, ((n - 1) / ST) & 1u);
-    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
-    tc05::drain(sm.mma.base, sm.out, tid);
-    consumer_sync();
+    tc05::after_sync();
 }
 #else
 // moe_mxfp8's mma: byte `bid` of each thread's scale word scales k32 step bid
@@ -225,7 +223,7 @@ template <class C, bool RELU2 = false, bool PAIRS = false>
 __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, unsigned char* raw) {
     static_assert(!(RELU2 && PAIRS), "paired layout is used only on plain dense outputs");
     static_assert(!PAIRS || BR * BW >= 16384 + 512, "paired 8-tile codes (16384 B) + scales (512 B) fit one stage");
-    constexpr int BT = C::BT, WR = C::WR, NT = C::NT, WTOK = C::WTOK, WROW = C::WROW, MT = C::MT, MR = C::MR;
+    constexpr int BT = C::BT, NT = C::NT, WTOK = C::WTOK, WROW = C::WROW, MT = C::MT, MR = C::MR;
     constexpr int ACT = C::ACT;
     unsigned char* act = raw;
     unsigned char* wt = raw + ACT;
@@ -239,9 +237,8 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
     // fastest inside the group, then the next row tile; the group's activations stay in L2 while every row tile sweeps
     // by, so each weight is read once a group and each activation once
     const auto tile = [&](int b, int& si, int& row0, int& tok0) {
-        const int first = b / (p.group * p.row_tiles) * p.group;
-        const int gsz = min(p.group, p.tok_tiles - first), in = b - first * p.row_tiles;
-        const int rt = in / gsz, tt = first + in % gsz;
+        const int2 pos = kernels::grouped_tile(b, p.tok_tiles, p.row_tiles, p.group);
+        const int tt = pos.x, rt = pos.y;
         si = 0;
         for (int i = 1; i < p.nseg; ++i)
             if (rt >= p.seg[i].tile0) si = i;
@@ -287,7 +284,12 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
         }
         return;
     }
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wtk = warp / WR, wrw = warp % WR;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+#if BASALT_CUDA_CC == 110
+    const int wtk = warp % C::WT, wrw = warp / C::WT;
+#else
+    const int wtk = warp / C::WR, wrw = warp % C::WR;
+#endif
     const int g = lane >> 2, q = lane & 3;
     int n = 0;
     for (int b = cta; b < p.tiles; b += ctas) {
@@ -295,12 +297,14 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
         tile(b, si, row0, tok0);
 #if BASALT_CUDA_CC == 110
         tc_product<PAIRS>(p, sm, act, wt, tid, tok0, n);
-        float acc[MT][MR][4];
+        // Layout F delivers the epilogue's two rows and two adjacent columns per lane.
+        float frag[MT][32];
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt)
-#pragma unroll
-            for (int mr = 0; mr < MR; ++mr)
-                tc05::fragment(acc[mt][mr], sm.out, wtk * WTOK + mt * 16 + g, wrw * WROW + mr * 8 + 2 * q);
+            tc05::load_16x256(sm.mma.base + ((wtk * WTOK + mt * 16) << 16) + wrw * WROW, frag[mt]);
+        tc05::wait_load();
+        consumer_sync();
+        const auto acc = reinterpret_cast<const float (*)[MR][4]>(frag);
 #else
         const int am = lane >> 3, a_row = (lane & 7) + ((am & 1) << 3), a_col = (am >> 1) * 16;
         const int sfa_row = ((lane & 1) << 3) | g;
@@ -695,7 +699,7 @@ void launch(const DenseOut* outs, int n, int64_t cols, const void* act, int64_t 
     p.row_tiles = tiles;
     p.tiles = tiles * p.tok_tiles;
     // the group's activation codes a quarter of the L2, every token tile when they all fit
-    p.group = (int) std::max<int64_t>(1, std::min<int64_t>(p.tok_tiles, (int64_t) l2_bytes() / 4 / ((int64_t) BT * cols)));
+    p.group = kernels::tiles_per_group(p.tok_tiles, BT * cols, l2_bytes() / 4);
     const int grid = std::min(p.tiles, sm_count());
     dense_kernel<C, RELU2, PAIRS><<<(unsigned) grid, C::NT, C::SMEM, (cudaStream_t) stream>>>(p);
     ck(RELU2 ? "gemm_relu2_mxfp8" : (PAIRS ? "gemm_paired" : "gemm"));

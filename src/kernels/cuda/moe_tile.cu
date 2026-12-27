@@ -90,8 +90,8 @@ constexpr int kMidGateUp = 1024;
 // Down (ff == 512): discrete GPUs stream full-K weight slices via persistent bulk CTA copies with evict-first L2 hint over
 // 2 stages, scaling from 64 rows by 8 entries (up to kSmallDown pairs, keeping wide SM counts filled) to 128 rows by 8
 // entries (up to kMidDown pairs) and 64 rows by 16 entries above. Compact integrated GPUs at ff == 512 keep full-K bulk
-// copies over 2 stages throughout: 32 rows by 8 entries below kCompactDown pairs and 64 rows by 16 entries with direct
-// activation loads from there; at ff == 1024 they use 32 rows by 8 entries below kWideDown pairs and 128 rows by 16
+// copies over 2 stages throughout: DownSmallCompact below kCompactDown pairs and 64 rows by 16 entries with direct
+// activation loads from there. At ff == 1024 they use 32 rows by 8 entries below kWideDown pairs and 128 rows by 16
 // entries from there. Tensor-parallel ff == 256 uses Down256 below kWideDown pairs and DownWide256 from there.
 // The wider full-K down shapes carry a whole weight row's stage per block, so at ff 1024 they outgrow an SM's 99 KB:
 // the 1024 width streams its weights in 256-value stages instead (DownChunk), and only the 512 width has them.
@@ -101,6 +101,11 @@ using DownBulk128 = xt::TmaCfg<kFf, 8, 8, 2, false, kFf, 1>;
 using DownBulk64T16 = xt::TmaCfg<kFf, 4, 16, 2, false, kFf, 1>;
 template<int F> using DownWide = xt::TmaCfg<F, 8, 16, 2>;
 template<int F> using DownChunk = xt::TmaCfg<F, 4, 8, 2, false, 256, 4>;
+#if BASALT_CUDA_CC == 110
+using DownSmallCompact = xt::TmaCfg<kFf, 4, 8, 2, false, kFf, 1, true>;
+#else
+using DownSmallCompact = DownBulk<kFf>;
+#endif
 using DownWideCompact = xt::TmaCfg<kFf, 4, 16, 2, false, kFf, 1, true>;
 using Down256 = xt::TmaCfg<256, 4, 8, 2, false, 256, 1>;
 using DownWide256 = xt::TmaCfg<256, 8, 16, 2>;
@@ -341,7 +346,7 @@ template<int F>
 void down_nvfp4(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
     if (compact_sm()) {
         if constexpr (F == kFf) {
-            if (p.pairs < kCompactDown) down_one<F, DownBulk<F>>(e, p, h, y, s);
+            if (p.pairs < kCompactDown) down_one<F, DownSmallCompact>(e, p, h, y, s);
             else down_one<F, DownWideCompact>(e, p, h, y, s);
         } else {
             if (p.pairs < kWideDown) down_one<F, DownBulk<F>>(e, p, h, y, s);

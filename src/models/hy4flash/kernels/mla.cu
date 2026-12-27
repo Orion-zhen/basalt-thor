@@ -4,6 +4,9 @@
 #include "basalt/kernels/mma_f16.cuh"
 #include "basalt/models/hy4flash/kernels.hpp"
 #include "mla_rows.cuh"
+#if BASALT_CUDA_CC == 110
+#include "mla_sm110.cuh"
+#endif
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -304,6 +307,22 @@ __global__ void prepare_kernel(const float* __restrict__ q, const float* __restr
     }
     cache_row(kv_raw, kv_norm, a, pos, ring, t, cache);
 }
+
+#if BASALT_CUDA_CC == 110
+__global__ void prepare_suffix(const float* q, const float* kv, const float* norm, MlaArgs a, int pos0, int ring,
+                               uint16_t* query, uint16_t* cache) {
+    const int t = blockIdx.x, pos = pos0 + t, i = threadIdx.x % 32;
+    cache_row(kv, norm, a, pos, ring, t, cache);
+    float c, s;
+    rope_pair(1.f, 0.f, i, 64, a.rope_base, axis_pos(a, pos, i), c, s);
+    for (int h = threadIdx.x / 32; h < a.heads; h += kThreads / 32) {
+        const int r = t * a.heads + h;
+        const float2 v = *reinterpret_cast<const float2*>(q + r * 256 + 192 + 2 * i);
+        *reinterpret_cast<__half2*>(query + r * 576 + 512 + 2 * i) =
+            __floats2half2_rn((v.x * c - v.y * s) * a.scale, (v.y * c + v.x * s) * a.scale);
+    }
+}
+#endif
 
 // A window's query rows and cache rows in one launch: blocks below heads * tiles take a tile of the head's k_b product into
 // the query row's latent part (the first tile also its rope part), the last n_tok blocks the tokens' cache rows. Positions
@@ -841,6 +860,16 @@ void attend_impl(const float* qcur, const C* cache, const RowSpans& r, int n_tok
     cudaStream_t st = (cudaStream_t) stream;
     if constexpr (!std::is_same_v<C, float>) {
         if (n_tok > kAttTok && a.heads % 16 == 0) {   // a chunk of rows; a window keeps the kernel below
+#if BASALT_CUDA_CC == 110
+            if constexpr (std::is_same_v<C, uint16_t>) {
+                if (a.heads % 32 == 0) {
+                    cudaFuncSetAttribute(thor::attend<float>, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(thor::Tile));
+                    thor::attend<float><<<dim3((a.heads + 63) / 64, n_tok), 512, sizeof(thor::Tile), st>>>(qcur, cache, r, sinks, a, ring, o_lat);
+                    if (!stream) cudaStreamSynchronize(nullptr);
+                    return;
+                }
+            }
+#endif
             const int g = mma_groups(a.heads);
             static std::atomic<bool> raised[64][2];
             int dev = 0;
@@ -933,6 +962,16 @@ void q8_0_heads_gemv(const void* w, const float* x, int x_head_stride, int x_tok
     }
     if (!stream) cudaStreamSynchronize(nullptr);
 }
+
+#if BASALT_CUDA_CC == 110
+void mla_prefill(const float* q, const float* kv, const float* norm, MlaArgs a, int pos, int tokens, int ring,
+                 uint16_t* query, uint16_t* cache, RowSpans spans, const float* sinks, uint16_t* out, void* stream) {
+    const auto st = static_cast<cudaStream_t>(stream);
+    prepare_suffix<<<tokens, kThreads, 0, st>>>(q, kv, norm, a, pos, ring, query, cache);
+    cudaFuncSetAttribute(thor::attend<uint16_t>, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(thor::Tile));
+    thor::attend<uint16_t><<<dim3((a.heads + 63) / 64, tokens), 512, sizeof(thor::Tile), st>>>(query, cache, spans, sinks, a, ring, out);
+}
+#endif
 
 size_t mla_attend_work_bytes(int heads, int max_cells, int max_rows) {
     return counters_bytes(heads) + (size_t) std::min(max_rows, kAttTok) * heads * chunks_of(max_cells) * (mqa::kLatent + 2) * sizeof(float);

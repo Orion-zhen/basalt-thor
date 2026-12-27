@@ -6,6 +6,9 @@
 // Here on the int8 mma (m16n8k32 s8, int32 accumulators: exact over any K the models have).
 #include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/prefill/i8_rows.cuh"
+#if BASALT_CUDA_CC == 110
+#include "dense_tcgen05.cuh"
+#endif
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -531,7 +534,8 @@ EncodeFn encode_fn() {
     }();
     return f;
 }
-void tmap(TmaDesc* out, const void* base, int64_t rows, int64_t cols, int box_rows) {
+template <class Map>
+void tmap(Map* out, const void* base, int64_t rows, int64_t cols, int box_rows) {
     const EncodeFn f = encode_fn();
     CUtensorMap m{};
     const cuuint64_t dim[2] = {(cuuint64_t) cols, (cuuint64_t) rows}, str[1] = {(cuuint64_t) cols};
@@ -800,6 +804,26 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     const cudaStream_t st = (cudaStream_t) stream;
     int* part = static_cast<int*>(ws);
     Plan pl = plan_of(seg, nseg, w_cols, tokens, rows, part != nullptr ? ws_bytes : 0);
+#if BASALT_CUDA_CC == 110
+    // Each TMEM tile stores to one segment, in 16-byte runs of BF16.
+    if (pl.persist && epi == Epilogue::StoreBF16 && std::all_of(seg, seg + nseg, [&](const Segment& s) {
+            return !s.planes && s.rows % dense_tc::N == 0 && wide_stores(s, epi);
+        })) {
+        dense_tc::Params<int8_t> p{};
+        p.count = nseg;
+        p.x_scale = act_scales ? act_scales : plane_scales(const_cast<void*>(act), tokens, w_cols);
+        tmap(&p.x, act, tokens, w_cols, Big::BT);
+        int first = 0;
+        for (int i = 0; i < nseg; ++i) {
+            const auto& s = seg[i];
+            tmap(&p.w[i], s.w, s.rows, w_cols, dense_tc::N);
+            const auto* scales = s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols);
+            p.out[i] = {static_cast<uint16_t*>(s.dst), s.ld_dst, first, scales};
+            first += (int) s.rows;
+        }
+        return dense_tc::launch(p, (int) tokens, first, (int) w_cols, st);
+    }
+#endif
     if (pl.sk.ctas > 0) {
         pl.sk.sums = part;
         return launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, act_scales, 1, nullptr, pl.sk);

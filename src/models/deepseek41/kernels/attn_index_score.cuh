@@ -203,23 +203,6 @@ __device__ __forceinline__ uint32_t pack_q_group32(const float* q_g32, int tig, 
 }
 
 #if BASALT_CUDA_CC == 110
-// Keys are the 128 rows of A. Each token supplies 32 columns of B, so even decode fills a 128x32 MMA.
-// The two K=64 steps select the low and high pairs of UE8M0 bytes in each row's scale word.
-template <int N>
-__device__ __forceinline__ void idx_mxfp4(unsigned d, const void* keys, const void* q, const void* sk, const void* sq) {
-    const unsigned ta = d + N, tb = ta + 4;
-    tc05::copy_scales(ta, sk);
-    tc05::copy_scales(tb, sq);
-    const uint64_t da = tc05::descriptor<64>(keys), db = tc05::descriptor<64>(q);
-#pragma unroll
-    for (unsigned i = 0; i < 2; ++i) {
-        const unsigned id = (8u << 24) | ((N / 8) << 17) | (1u << 23) | (1u << 10) | (1u << 7) | (i << 30) | (i << 5);
-        asm volatile("{ .reg .pred p; setp.ne.u32 p, %6, 0;\n"
-                     "tcgen05.mma.cta_group::1.kind::mxf4.block_scale.scale_vec::2X [%0], %1, %2, %3, [%4], [%5], p; }"
-                     :: "r"(d), "l"(da + 2 * i), "l"(db + 2 * i), "r"(id), "r"(ta), "r"(tb), "r"(i) : "memory");
-    }
-}
-
 // One thread per key. Keep the warp scorer's pairings and reduction order within each 16-head half.
 __device__ __forceinline__ float idx_half_score(const float (&v)[16], float w, int h) {
     float s[8];
@@ -288,8 +271,9 @@ __device__ __forceinline__ void idx_score_tc05(const float* iq, const float* iw,
         __syncthreads();
         const unsigned d = state.base;
         if (tid == 0) {
-            asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
-            idx_mxfp4<N>(d, keys, q, sk, sq);
+            // Keys supply the 128 rows and each token supplies 32 columns.
+            tc05::after_sync();
+            tc05::mxfp4<N>(d, keys, q, sk, sq);
             tc05::commit(state.done);
         }
         tc05::wait(state, phase);

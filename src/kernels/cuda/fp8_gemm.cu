@@ -4,6 +4,9 @@
 #include "basalt/kernels/fp8_gemm.hpp"
 #include "basalt/kernels/fp8_tma/fp8_gemm.cuh"
 #include "sm_count_cache.hpp"
+#if BASALT_CUDA_CC == 110
+#include "basalt/kernels/tcgen05_gemm.cuh"
+#endif
 
 #include <cuda.h>
 
@@ -111,6 +114,35 @@ struct LinearF32Output {
     }
 };
 
+#if BASALT_CUDA_CC == 110
+// Keep the narrow product in TMEM for all of K. As in fp8_finish_mma_tile, round the scaled result
+// to BF16 before widening to FP32, here without staging the output in shared memory.
+using NarrowPipe = tc05::GemmPipe<128, 3, uint8_t>;
+__global__ void fp8_narrow_kernel(const __grid_constant__ Fp8TmaDescriptors maps, Fp8A8Gemm g, float* y) {
+    extern __shared__ __align__(1024) unsigned char tiles[];
+    __shared__ NarrowPipe pipe;
+    // Keep both halves of a 256-row projection adjacent so they share activation reads in L2.
+    const int row = (blockIdx.x / 2) * 128, col = (blockIdx.x % 2) * 128;
+    float v[4][16];
+    pipe.tile(tiles, maps, row, col, g.k / 128, v);
+    const int token = row + threadIdx.x % 128, r = col + threadIdx.x / 128 * 64;
+    if (token >= g.tokens) return;
+    const float scale = g.x_scales[token];
+    float* dst = y + (int64_t) token * g.rows + r;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const float w = __uint_as_float((unsigned) g.w_scales[r + i * 16 + j] << 16);
+            v[i][j] = __bfloat162float(__float2bfloat16_rn(v[i][j] * scale * w));
+        }
+#pragma unroll
+        for (int j = 0; j < 16; j += 4)
+            *reinterpret_cast<float4*>(dst + i * 16 + j) = make_float4(v[i][j], v[i][j + 1], v[i][j + 2], v[i][j + 3]);
+    }
+}
+#endif
+
 // The plain projection: NInfer's RTX 5090 tile tiers (32x64 for short windows, 64x128 mid, 128x128 bulk).
 using Thin = Fp8A8TmaMmaSchedule<32, 64, 128, 1, 2, 3, 2>;
 using Mid = Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 3, 1>;
@@ -186,6 +218,16 @@ void fp8_a8_gemm_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream) {
 
 void fp8_a8_gemm_f32(const Fp8A8Gemm& g, float* y, void* stream) {
     check(g);
+#if BASALT_CUDA_CC == 110
+    // Dispatch by projection shape only. The two MMA families round partial sums differently.
+    if (g.rows == 256 && g.k >= 4096) {
+        const Fp8TmaDescriptors maps{fp8_tma_map(g.x, g.tokens, g.k, 128, 128), fp8_tma_map(g.w, g.rows, g.k, 128, 128)};
+        const int bytes = prepare_shared<NarrowPipe::Bytes, fp8_narrow_kernel>();
+        fp8_narrow_kernel<<<2 * div_up(g.tokens, 128), 256, bytes, (cudaStream_t) stream>>>(maps, g, y);
+        FP8_TMA_CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+#endif
     gemm(g, LinearF32Output{y, g.rows}, (cudaStream_t) stream);
 }
 

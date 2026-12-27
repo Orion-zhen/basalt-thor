@@ -379,6 +379,65 @@ __global__ void __launch_bounds__(256) native_gu_rows2_kernel(const unsigned lon
     }
 }
 
+#if BASALT_CUDA_CC == 110
+template<bool DOWN, int K>
+__global__ void __launch_bounds__(256) native_nvfp4_rows2_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                                const int32_t* __restrict__ grp_start,
+                                                                const int32_t* __restrict__ n_groups,
+                                                                const int32_t* __restrict__ ent_idx,
+                                                                const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+                                                                float* __restrict__ out, float* __restrict__ up) {
+    using F = Fmt<40>;
+    using S = Split<40>;
+    constexpr int row_bytes = K / F::qk * sizeof(block_nvfp4), rows = 2 * GU_ROWS;
+    const int ng = *n_groups;
+    if (!DOWN && ng <= (int) gridDim.y) pdl_launch_dependents();
+    if (blockIdx.y >= ng) return;
+    const int row = blockIdx.x * rows + 2 * (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    const bool is_up = !DOWN && row >= K;
+    const int r = is_up ? row - K : row;
+    const size_t w_off = (DOWN ? L.down_off : is_up ? L.up_off : 0) + r * row_bytes;
+    float* dst = is_up ? up : out;
+    if constexpr (DOWN) {
+        const uint8_t* p = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + blockIdx.x * rows * row_bytes;
+        if (threadIdx.x * 128 < rows * row_bytes)
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(p + threadIdx.x * 128));
+        pdl_wait();
+        pdl_launch_dependents();
+    }
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
+        const float sc = expert_out_scale<40>(grp_ptr[g], L, DOWN ? 2 : is_up);
+        const int end = grp_start[g + 1];
+        const auto dot = [&]<int N>(int e) {
+            float s[N][2] = {};
+#pragma unroll
+            for (int k = lane; k < K / F::qk * F::ipb; k += 32) {
+                const int kbx = k / F::ipb, iqs = k % F::ipb;
+                const auto w0 = S::load(wr, kbx, iqs);
+                const auto w1 = S::load(wr + row_bytes, kbx, iqs);
+#pragma unroll
+                for (int c = 0; c < N; ++c) {
+                    const int src = DOWN ? e + c : ent_idx[e + c];
+                    const block_q8_1* x = xq + src * (K / 32) + kbx * (F::qk / 32);
+                    s[c][0] += S::apply(w0, x, iqs);
+                    s[c][1] += S::apply(w1, x, iqs);
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < N; ++c) {
+                const float v0 = warp_sum(s[c][0]) * sc, v1 = warp_sum(s[c][1]) * sc;
+                const int d = DOWN ? ent_idx[e + c] : e + c;
+                if (lane < 2) dst[(size_t) d * K + r + lane] = lane == 0 ? v0 : v1;
+            }
+        };
+        int e = grp_start[g];
+        for (; e + 1 < end; e += 2) dot.template operator()<2>(e);
+        if (e < end) dot.template operator()<1>(e);
+    }
+}
+#endif
+
 // native_gu_multi_kernel with the group's activations in shared memory, kGuStageT entries at a time: a q8_1 block
 // is 9 words, so the lanes' block-strided reads fall in distinct banks instead of spanning ~9 cache lines per load.
 // The same loads in the same order from shared memory, so the same bits.

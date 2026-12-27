@@ -429,6 +429,34 @@ bool check(const char* name, int64_t ctx, int64_t nq, bool aligned, Expect expec
     return ok;
 }
 
+#if BASALT_CUDA_CC == 110
+// On Thor the FP32 and BF16 kernels each need the TC05 swizzle alignment. With identical queries and zero
+// gate logits, every gated half must be exactly the FP32 result times 0.5, rounded once.
+bool check_gated_union() {
+    std::mt19937 rng(77);
+    const Call c = make_selections(2048, 13, rng);
+    const Pools p(2048, 1000);
+    Dev d(c.nq, c.cap, 2000);
+    d.load(c);
+    for (float& q : d.q) {
+        const uint32_t bits = (uint32_t) f2bf(q) << 16;
+        std::memcpy(&q, &bits, sizeof(q));
+    }
+    ck(cudaMemcpy(d.dq, d.q.data(), d.q.size() * sizeof(float), cudaMemcpyHostToDevice), "BF16 queries");
+    ck(cudaMemset(d.qfb, 0, d.qf.size() * sizeof(uint16_t)), "zero gate");
+    const auto ref = d.rows(p, 0, c.nq);
+    if (!d.gated(p, 0, c.nq)) return false;
+    const auto got = down(d.o16, ref.size());
+    for (size_t i = 0; i < ref.size(); ++i) {
+        if (got[i] != f2h(0.5f * ref[i])) {
+            std::printf("FAIL gated union at %zu: %.8g vs %.8g\n", i, h2f(got[i]), 0.5f * ref[i]);
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
 // ---- the microbench on a BASALT_QSA_DUMP file ----
 struct Record {
     int64_t layer = 0, p0 = 0, nq = 0, cap = 0;
@@ -595,6 +623,9 @@ int main(int argc, char** argv) {
     }
     int fails = 0;
     if (!do_bench) {
+#if BASALT_CUDA_CC == 110
+        if (!check_gated_union()) ++fails;
+#endif
         struct Case { const char* name; int64_t ctx, nq; bool aligned; Expect expect; };
         const bool sweep = std::getenv("BASALT_QSA_UNION_CAP") != nullptr;   // a swept cap: coverage is not checked
         const Case cases[] = {{"16K", 16384, 1024, true, Expect::Both},

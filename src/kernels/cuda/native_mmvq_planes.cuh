@@ -67,7 +67,7 @@ __device__ __forceinline__ Q8Planes seg_planes(const Q8Planes& w, const SegArgs&
 // Q8_0 planes times Q8_1 columns in one fixed order at every column count: y[col][row] is (c0 + c1) + (c2 + c3), chain c
 // the blocks kbx = c, c + 4, .. in order of acc = fmaf(d_w * d_x, float(dot), acc) from 0, dot the block's exact 32-value
 // integer dot (then the softcap). Any kernel that computes those operands gives the same bits, so a column's result
-// never depends on the columns beside it, and one column (a single stream) and a batch agree. Up to 3 columns: a warp a
+// never depends on the columns beside it, and one column (a single stream) and a batch agree. Default up to 3 columns: a warp a
 // row, 4 lanes a block (dp4a, then a butterfly: the integer dot is exact in any order), 8 blocks a step. More: a block of
 // 64 rows x 64 columns on int8 tensor cores (one mma.m16n8k32 a block per 16 x 8 tile), K staged through shared memory
 // 4 blocks (one of each chain) a step. K a multiple of 256.
@@ -302,6 +302,41 @@ __device__ __forceinline__ uint4 i8_stream16(const void* p) {
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
     return v;
 }
+
+#if BASALT_CUDA_CC == 110
+// Thor: four rows per warp. Each lane pair owns one chain, so only the integer dot needs a shuffle inside the loop.
+template<int NC>
+__global__ void __launch_bounds__(128) native_q8p_pair_kernel(Q8Planes w, SegArgs a, int n_in, float softcap) {
+    const SegPick p = seg_pick(a, int(blockIdx.x));
+    const int lane = threadIdx.x & 7, row = 16 * p.bx + int(threadIdx.x >> 3);
+    const int r = p.row0 + min(row, p.n_out - 1), nb = n_in / 32;
+    const int8_t* wr = w.codes + (size_t) r * n_in + 16 * lane;
+    const half* ws = w.scales + (size_t) r * nb + (lane >> 1);
+    pdl_launch_dependents();
+    pdl_wait();
+    float acc[NC] = {};
+#pragma unroll 4
+    for (int kb = 0; kb < nb; kb += 4) {
+        const uint4 v = i8_stream16(wr + kb * 32);
+        const float dw = __half2float(__ldg(ws + kb));
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const Q81Block& xb = p.x[c * nb + kb + (lane >> 1)];
+            const int* u = reinterpret_cast<const int*>(xb.qs) + 4 * (lane & 1);
+            int d = DP4A(int(v.x), u[0], DP4A(int(v.y), u[1], DP4A(int(v.z), u[2], DP4A(int(v.w), u[3], 0))));
+            d += __shfl_xor_sync(0xffffffffu, d, 1);
+            acc[c] = fmaf(__fmul_rn(dw, __low2float(xb.ds)), float(d), acc[c]);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const float s01 = __fadd_rn(acc[c], __shfl_down_sync(0xffffffffu, acc[c], 2));
+        const float s23 = __shfl_down_sync(0xffffffffu, s01, 4);
+        if (lane == 0 && row < p.n_out) p.y[(size_t) c * p.n_out + row] = qc_out(__fadd_rn(s01, s23), softcap);
+    }
+}
+#endif
+
 // SW: the input is silu(gate) * up, quantized by each block into its shared memory after the grid dependency wait
 // with native_swiglu_quantize_q8_1_kernel's arithmetic (a warp a block), so its q8_1 has that kernel's bits
 template<int NC, bool SW = false>
@@ -447,7 +482,15 @@ void launch_q8p_chain(const Q8Planes* w, const int* row0, const int* n_out, cons
             if (blocks * ((ncols + sc[c] - 1) / sc[c]) >= sm_count()) shape = c;
         }
     }
-    const int rows = gemv ? 4 : ncols <= 16 ? 32 : shape == 0 ? 128 : shape == 3 ? 32 : 64;
+    int rows = gemv ? 4 : ncols <= 16 ? 32 : shape == 0 ? 128 : shape == 3 ? 32 : 64;
+#if BASALT_CUDA_CC == 110
+    // The lane pairs need enough rows to fill the SMs, especially against the 32 x 8 tile at four columns.
+    if (ncols >= 2 && ncols <= 4 && w[0].scales && ((uintptr_t) w[0].codes & 15) == 0) {
+        int m = 0;
+        for (int i = 0; i < n_seg; ++i) m += n_out[i];
+        if (m >= (ncols == 4 ? 3072 : 1024)) rows = 16;
+    }
+#endif
     SegArgs a{};
     Q8PlanesSegs ws{};
     bool one = true;   // every segment's rows are rows of w[0]
@@ -465,6 +508,16 @@ void launch_q8p_chain(const Q8Planes* w, const int* row0, const int* n_out, cons
         if (((uintptr_t) x[k] & 15) != 0) throw std::invalid_argument("native MMVQ: Q8_1 columns must be 16-byte aligned");
     }
     if (gemv && !one) throw std::invalid_argument("native MMVQ: the four-row blocks take one matrix's segments");
+#if BASALT_CUDA_CC == 110
+    if (rows == 16) {
+        switch (ncols) {
+        case 2: launch_pdl(native_q8p_pair_kernel<2>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;
+        case 3: launch_pdl(native_q8p_pair_kernel<3>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;
+        default: launch_pdl(native_q8p_pair_kernel<4>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;
+        }
+        return;
+    }
+#endif
     if (gemv) {
         switch (ncols) {
         case 1: launch_pdl(native_q8p_chain_gemv_kernel<1>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;

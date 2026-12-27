@@ -135,6 +135,9 @@ void gather_tails(const Product& p, size_t tail_off, float* dst, void* stream) {
 #if BASALT_CUDA_CC == 110
 template <bool GATHER, bool SWIGLU, bool FLAT = false, bool TWO = false> void launch(const GemmArgs& a, dim3 grid, cudaStream_t s) {
     static_assert(GATHER == SWIGLU);
+    if constexpr (FLAT && TWO) {
+        if (a.w_cols == thor::Bulk1536::K) return thor::launch<SWIGLU, true, true>(a, grid, s, thor::Bulk1536{});
+    }
     thor::launch<SWIGLU, FLAT, TWO>(a, grid, s);
 }
 #else

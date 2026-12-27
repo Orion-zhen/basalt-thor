@@ -221,6 +221,15 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
             native_gu_multi_kernel<40, false, 128><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             return;
         }
+#if BASALT_CUDA_CC == 110
+        if (!g_old_kernels && !g_grouped_v1 && L.n_embd == 1536) {
+            if (L.n_ff == 1536) {
+                const dim3 g2(grid.x / 2, grid.y);
+                native_nvfp4_rows2_kernel<false, 1536><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            } else native_gu_multi_kernel<40, false, 96><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            return;
+        }
+#endif
     }
     if constexpr (TG == 39) {
         if (allow_mma && !g_old_kernels && mxfp4_cpasync && mxfp4_gu_cpasync_usable(L)) {
@@ -317,6 +326,15 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
         if (dep) launch_dependent(native_down_multi_kernel<39, true>, grid, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         else native_down_multi_kernel<39><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     }
+#if BASALT_CUDA_CC == 110
+    else if (TD == 40 && dep && L.n_ff == 1536) {
+        if (L.n_embd == 1536) {
+            const dim3 g2(grid.x / 2, grid.y);
+            launch_dependent(native_nvfp4_rows2_kernel<true, 1536>, g2, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out,
+                             (float*) nullptr);
+        } else launch_dependent(native_down_multi_kernel<40, true, 96>, grid, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    }
+#endif
     else if (dep) launch_dependent(native_down_multi_kernel<TD, true>, grid, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else native_down_multi_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }

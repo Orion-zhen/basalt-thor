@@ -156,7 +156,7 @@ __device__ __forceinline__ void mx_cols_load(MxCols<K, CT>& x, const block_q8_1*
             if constexpr (TY == 40) {   // bytes 2 t, 2 t + 8, 16 + 2 t, 24 + 2 t and the ones after them
                 const int w = 1 + (t >> 1), sh = 16 * (t & 1);
 #pragma unroll
-                for (int m = 0; m < 4; ++m) x.b[ct][j][m] = s8x2_half2(xg && in ? __ldg(xg + 9 * u + w + 2 * m) >> sh : 0u);
+                for (int m = 0; m < 4; ++m) x.b[ct][j][m] = s8x2_half2(cg < ne && in ? __ldg(xg + 9 * u + w + 2 * m) >> sh : 0u);
             } else {
                 const uint32_t q0 = xg && in ? __ldg(xg + 9 * u + 1 + t) : 0u, q1 = xg && in ? __ldg(xg + 9 * u + 5 + t) : 0u;
                 x.b[ct][j][0] = s8x2_half2(q0);

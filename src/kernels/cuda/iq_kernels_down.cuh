@@ -63,6 +63,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
                                                                 float* __restrict__ out) {
     const int ng = *n_groups;
     if (blockIdx.y >= ng) return;
+    const int64_t n_ff = TD == 40 && KC > 0 ? KC / Fmt<TD>::ipb * Fmt<TD>::qk : L.n_ff;
     constexpr bool PRE = DEP && TD == 20;
     // PRE: this thread's weight words for the block's first group are loaded before the wait (the weights do not
     // depend on the previous kernel), so the first entry batch starts with them in registers
@@ -85,7 +86,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
         }
     }
     if constexpr (DEP) {
-        const int rows = L.n_ff == 640 ? (kDown40<TD> ? 32 : TD == 42 ? 16 : 8) : 8;
+        const int rows = n_ff == 640 ? (kDown40<TD> ? 32 : TD == 42 ? 16 : 8) : 8;
         const int r0 = blockIdx.x * rows, nr = min(rows, (int) L.n_embd - r0);
         const uint8_t* p = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + (size_t) r0 * L.d_row;
         for (int o = threadIdx.x * 128; o < nr * (int) L.d_row; o += 256 * 128)
@@ -94,7 +95,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
         pdl_launch_dependents();   // the tail wait may start polling the tiers once every block is past its wait
     }
     __shared__ uint32_t s_hq_buf[GRP_NC * 20 * 9];
-    const int nb = (int) (down_k(TD, L.n_ff) / Fmt<TD>::qk), hb = (int) (down_k(TD, L.n_ff) / 32);
+    const int nb = (int) (down_k(TD, n_ff) / Fmt<TD>::qk), hb = (int) (down_k(TD, n_ff) / 32);
     if constexpr (kDown40<TD>) {   // K = 40 calls per row either way: 8 lanes a row
         if (hb == 20) {
             const int r = blockIdx.x * 32 + (threadIdx.x >> 3);

@@ -7,6 +7,7 @@
 // Adapted from Infernix (Ian Ranson and contributors), src/ops/linear_attention/gated_delta_net/chunked/,
 // Apache-2.0: see THIRD_PARTY_LICENSES.
 #include "basalt/kernels/gdn_prompt.hpp"
+#include "basalt/kernels/warp_rows.cuh"
 #include "basalt/prefill/i8_rows.cuh"
 
 #include <cuda_bf16.h>
@@ -28,6 +29,8 @@ constexpr int S = 128;
 template <int HK, int HV> __host__ __device__ constexpr int conv_channels() { return 2 * HK * S + HV * S; }
 constexpr int CK = 16;     // tokens per chunk
 constexpr int NTH = 256;   // threads of the prepare kernel
+template <class In> constexpr bool kThorBf16 = BASALT_CUDA_CC == 110 && sizeof(In) == 2;
+template <class In, int HV> constexpr bool kThor32 = kThorBf16<In> && HV == 32;
 constexpr float kLog2E = 1.4426950408889634f;
 
 // q/k of one key head and chunk; shared by the key head's value heads
@@ -100,9 +103,15 @@ __device__ __forceinline__ float ld1(const __nv_bfloat16* p) { return __bfloat16
 __device__ __forceinline__ float round_as(float v, const float*) { return v; }
 __device__ __forceinline__ float round_as(float v, const __nv_bfloat16*) { return __bfloat162float(__float2bfloat16_rn(v)); }
 template <class In>
-__device__ __forceinline__ float conv_silu(float v0, float v1, float v2, float x, const float (&w)[4]) {
-    const float s = __fmaf_rn(x, w[3], __fmaf_rn(v2, w[2], __fmaf_rn(v1, w[1], __fmul_rn(v0, w[0]))));
-    return round_as(s / (1.0f + __expf(-s)), (const In*) nullptr);
+__device__ __forceinline__ float conv_silu(bool live, float v0, float v1, float v2, float x, const float (&w)[4]) {
+    const auto eval = [&] {
+        const float s = __fmaf_rn(x, w[3], __fmaf_rn(v2, w[2], __fmaf_rn(v1, w[1], __fmul_rn(v0, w[0]))));
+        return round_as(s / (1.0f + __expf(-s)), (const In*) nullptr);
+    };
+    if constexpr (kThorBf16<In>) {
+        const float v = eval();
+        return live ? v : 0.0f;
+    } else return live ? eval() : 0.0f;
 }
 
 template <int G> struct PrepareShared {
@@ -117,12 +126,13 @@ template <int G> struct PrepareShared {
 
 // Block (chunk, key head): a thread per q/k channel of the head for the conv and norm.  The q/k conv, norm and Gram
 // products once per key head, then the control of each of its value heads (qh, qh + 16, ...).
+// Five blocks per SM fit a 32-head, 256-token slice in three waves on 20 SMs.
 template <class In, int HK, int HV>
-__global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __restrict__ hist, const In* __restrict__ qkv,
-                                                             const float* __restrict__ conv_w,
-                                                             const float* __restrict__ gate,
-                                                             const float* __restrict__ beta, float eps, int t0, int slice_T,
-                                                             QkChunk* __restrict__ qk_out, Control* __restrict__ ctl_out) {
+__global__ void __launch_bounds__(NTH, (kThorBf16<In> ? (HV == 32 ? 5 : 4) : 2))
+gdn_prepare_kernel(const float* __restrict__ hist, const In* __restrict__ qkv,
+                   const float* __restrict__ conv_w, const float* __restrict__ gate,
+                   const float* __restrict__ beta, float eps, int t0, int slice_T,
+                   QkChunk* __restrict__ qk_out, Control* __restrict__ ctl_out) {
     constexpr int C = conv_channels<HK, HV>(), G = HV / HK;
     static_assert(CK * G <= 64, "gdn_prepare_kernel warp phases assume at most 64 decay lanes");
     __shared__ PrepareShared<G> sm;
@@ -138,16 +148,24 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
 #pragma unroll
     for (int r = 0; r < CK; ++r) {
         const float x = r < length ? ld1(qkv + (int64_t) (start + r) * C + ch) : 0.0f;
-        v[r] = r < length ? conv_silu<In>(x0, x1, x2, x, w) : 0.0f;
+        v[r] = conv_silu<In>(r < length, x0, x1, x2, x, w);
         x0 = x1; x1 = x2; x2 = x;
     }
     // each row's L2 norm over the head's 128 channels: warp sums, then the four warps of q (k)
+    if constexpr (kThorBf16<In>) {
+        float sq[CK];
 #pragma unroll
-    for (int r = 0; r < CK; ++r) {
-        float sq = v[r] * v[r];
+        for (int r = 0; r < CK; ++r) sq[r] = v[r] * v[r];
+        const float sum = warp_row_sum(sq, lane);
+        if (!(lane & 1)) sm.sumsq[warp][lane / 2] = sum;
+    } else {
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
-        if (lane == 0) sm.sumsq[warp][r] = sq;
+        for (int r = 0; r < CK; ++r) {
+            float sq = v[r] * v[r];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+            if (lane == 0) sm.sumsq[warp][r] = sq;
+        }
     }
     __syncthreads();
     {
@@ -286,8 +304,10 @@ template <class In, int DV> struct ChunkShared {
     uint64_t full[ST], empty[ST];
 };
 // a warp's float2 reads of 8 rows x its 8 columns spread over the banks
-template <int DV> __device__ __forceinline__ int value_index(int row, int col) {
-    if constexpr (DV >= 32) return row * DV + (col ^ ((row & 3) * 8));
+template <class In, int DV> __device__ __forceinline__ int value_index(int row, int col) {
+    // A 32-column BF16 row spans 16 banks. Row parity already selects the bank half.
+    if constexpr (kThorBf16<In> && DV == 32) return row * DV + (col ^ (((row >> 1) & 3) * 8));
+    else if constexpr (DV >= 32) return row * DV + (col ^ ((row & 3) * 8));
     else if constexpr (DV == 16) return row * DV + (col ^ (((row >> 1) & 1) * 8));
     else return row * DV + col;
 }
@@ -369,7 +389,7 @@ __device__ __forceinline__ void produce(ChunkShared<In, DV>& sm, const In* __res
 #pragma unroll
         for (int i = lane; i < CK * PER_ROW; i += 32) {
             const int row = i / PER_ROW, col = (i % PER_ROW) * EL, t = t0 + chunk * CK + row;
-            cp16(st.value + value_index<DV>(row, col), vsrc + (int64_t) (t < t_end ? t : 0) * C + col, t < t_end ? 16 : 0);
+            cp16(st.value + value_index<In, DV>(row, col), vsrc + (int64_t) (t < t_end ? t : 0) * C + col, t < t_end ? 16 : 0);
         }
         mbar_arrive_cp_async(&sm.full[slot]);
     }
@@ -413,37 +433,49 @@ __device__ __forceinline__ void consume(ChunkShared<In, DV>& sm, float* __restri
         const int slot = chunk % ST;
         float2 prev[3];
 #pragma unroll
-        for (int i = 0; i < 3; ++i)
-            prev[i] = make_float2(__shfl_sync(0xffffffffu, last.x, (5 + i) * 4 + t), __shfl_sync(0xffffffffu, last.y, (5 + i) * 4 + t));
+        for (int i = 0; i < 3; ++i) {
+            // For g + i < 3, tap i needs row 13 + g + i. Fetch it directly instead of selecting among three rows.
+            if constexpr (kThor32<In, HV>)
+                prev[i] = make_float2(__shfl_down_sync(0xffffffffu, last.x, (5 + i) * 4),
+                                      __shfl_down_sync(0xffffffffu, last.y, (5 + i) * 4));
+            else
+                prev[i] = make_float2(__shfl_sync(0xffffffffu, last.x, (5 + i) * 4 + t), __shfl_sync(0xffffffffu, last.y, (5 + i) * 4 + t));
+        }
         mbar_wait(&sm.full[slot], (chunk / ST) & 1);
         const Stage<In, DV>& sg = sm.stage[slot];
         const ControlTile& p = sg.control;
         float hist_acc[4] = {}, pred[4] = {};
+        constexpr bool conv_first = kThor32<In, HV> && DV == 32;
         // pred = K S and hist = Q S (BF16 MMA, the state rounded to BF16 as their shared B operand)
+        const auto predict = [&] {
 #pragma unroll
-        for (int m = 0; m < MT; ++m) {
-            unsigned ka[4], qa[4];
-            load_bf16_a(sg.qk.k, m * 16, lane, ka);
-            load_bf16_a(sg.qk.q, m * 16, lane, qa);
-            const unsigned b0 = movmatrix_t(pack_bf16x2(st[m][0], st[m][1]));
-            const unsigned b1 = movmatrix_t(pack_bf16x2(st[m][2], st[m][3]));
-            mma_bf16(pred, ka[0], ka[1], ka[2], ka[3], b0, b1);
-            mma_bf16(hist_acc, qa[0], qa[1], qa[2], qa[3], b0, b1);
-        }
+            for (int m = 0; m < MT; ++m) {
+                unsigned ka[4], qa[4];
+                load_bf16_a(sg.qk.k, m * 16, lane, ka);
+                load_bf16_a(sg.qk.q, m * 16, lane, qa);
+                const unsigned b0 = movmatrix_t(pack_bf16x2(st[m][0], st[m][1]));
+                const unsigned b1 = movmatrix_t(pack_bf16x2(st[m][2], st[m][3]));
+                mma_bf16(pred, ka[0], ka[1], ka[2], ka[3], b0, b1);
+                mma_bf16(hist_acc, qa[0], qa[1], qa[2], qa[3], b0, b1);
+            }
+        };
+        if constexpr (!conv_first) predict();
         // the values: the conv of rows g and g + 8
         float2 x[8];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int row = g - 3 + i;
-            x[i] = row >= 0 ? ld2(sg.value + value_index<DV>(row, col)) : row == -3 ? prev[0] : row == -2 ? prev[1] : prev[2];
-            x[4 + i] = ld2(sg.value + value_index<DV>(g + 5 + i, col));
+            x[i] = row >= 0 ? ld2(sg.value + value_index<In, DV>(row, col))
+                            : kThor32<In, HV> ? prev[i] : row == -3 ? prev[0] : row == -2 ? prev[1] : prev[2];
+            x[4 + i] = ld2(sg.value + value_index<In, DV>(g + 5 + i, col));
         }
         last = x[7];
         const bool live0 = chunk * CK + g < slice_T, live1 = chunk * CK + g + 8 < slice_T;
-        const float v00 = live0 ? conv_silu<In>(x[0].x, x[1].x, x[2].x, x[3].x, w0) : 0.0f;
-        const float v01 = live0 ? conv_silu<In>(x[0].y, x[1].y, x[2].y, x[3].y, w1) : 0.0f;
-        const float v10 = live1 ? conv_silu<In>(x[4].x, x[5].x, x[6].x, x[7].x, w0) : 0.0f;
-        const float v11 = live1 ? conv_silu<In>(x[4].y, x[5].y, x[6].y, x[7].y, w1) : 0.0f;
+        const float v00 = conv_silu<In>(live0, x[0].x, x[1].x, x[2].x, x[3].x, w0);
+        const float v01 = conv_silu<In>(live0, x[0].y, x[1].y, x[2].y, x[3].y, w1);
+        const float v10 = conv_silu<In>(live1, x[4].x, x[5].x, x[6].x, x[7].x, w0);
+        const float v11 = conv_silu<In>(live1, x[4].y, x[5].y, x[6].y, x[7].y, w1);
+        if constexpr (conv_first) predict();
         // residual R = V - diag(prefix) K S
         const float r[4] = {v00 - p.prefix[g] * pred[0], v01 - p.prefix[g] * pred[1],
                             v10 - p.prefix[g + 8] * pred[2], v11 - p.prefix[g + 8] * pred[3]};
@@ -484,12 +516,14 @@ __device__ __forceinline__ void consume(ChunkShared<In, DV>& sm, float* __restri
 }
 
 template <class In, int HK, int HV, int DV>
-__global__ void __launch_bounds__((DV / 8 + 1) * 32) gdn_chunk_kernel(float* __restrict__ state, const float* __restrict__ hist,
-                                                                     const In* __restrict__ qkv,
-                                                                     const float* __restrict__ conv_w,
-                                                                     const QkChunk* __restrict__ qk,
-                                                                     const Control* __restrict__ ctl,
-                                                                     __nv_bfloat16* __restrict__ y, int t0, int slice_T) {
+#if BASALT_CUDA_CC == 110
+__global__ void __launch_bounds__((DV / 8 + 1) * 32, (kThor32<In, HV> && DV == 32 ? 4 : 1))
+#else
+__global__ void __launch_bounds__((DV / 8 + 1) * 32)
+#endif
+gdn_chunk_kernel(float* __restrict__ state, const float* __restrict__ hist, const In* __restrict__ qkv,
+                 const float* __restrict__ conv_w, const QkChunk* __restrict__ qk, const Control* __restrict__ ctl,
+                 __nv_bfloat16* __restrict__ y, int t0, int slice_T) {
     constexpr int NC = DV / 8;   // consumer warps
     extern __shared__ __align__(16) unsigned char backing[];
     auto& sm = *reinterpret_cast<ChunkShared<In, DV>*>(backing);
@@ -511,8 +545,10 @@ __global__ void __launch_bounds__((DV / 8 + 1) * 32) gdn_chunk_kernel(float* __r
 
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
 
+template <class T> struct alignas(4 * sizeof(T)) Norm4 { T x[4]; };
+
 // The output norm rmsnorm(o) * gamma * act(z) over each head's 128 columns, a block per token over all its heads, for
-// the out projection.  A warp takes a head at a time, lane l holding columns l, l + 32, l + 64 and l + 96; the sum of
+// the out projection.  A warp takes a head at a time, each lane holding four columns (contiguous or stride 32). The sum of
 // squares adds the four 32-column warp sums in order.  E4M3: rounded straight to E4M3, scale amax / 448 per token, codes
 // v * (448 / amax) rounded to nearest even and saturated (prefill::fp8::quantize's rows, bitwise).  Bf16: rounded to
 // BF16 (yn16) with the token's largest |value| as stored (rowmax, for prefill::fp4_dense::quantize_amax).  Half: into
@@ -532,6 +568,7 @@ __global__ void __launch_bounds__(kNormWarps * 32) gdn_out_norm_token_kernel(con
                                                                             float* __restrict__ amax_out = nullptr,
                                                                             const float* __restrict__ amax_in = nullptr) {
     constexpr bool Keep = Out == NormOut::E4M3 || Out == NormOut::I8;   // the values kept for a rounding by the token amax
+    constexpr bool Packed = kThorBf16<In> && (Out == NormOut::I8 || Out == NormOut::Half);
     __shared__ float red[kNormWarps];
     constexpr int kNormHeads = (HV + kNormWarps - 1) / kNormWarps;
     const int64_t t = blockIdx.x;
@@ -543,22 +580,37 @@ __global__ void __launch_bounds__(kNormWarps * 32) gdn_out_norm_token_kernel(con
         const int head = warp + i * kNormWarps;
         if (head >= HV) break;
         const size_t base = (size_t) t * HV * S + (size_t) head * S;
+        Norm4<__nv_bfloat16> y4;
+        Norm4<In> z4;
+        Norm4<float> g4;
+        if constexpr (Packed) {
+            y4 = reinterpret_cast<const Norm4<__nv_bfloat16>*>(y + base)[lane];
+            z4 = reinterpret_cast<const Norm4<In>*>(z + base)[lane];
+            g4 = reinterpret_cast<const Norm4<float>*>(gamma)[lane];
+        }
         float oc[4], w[4];
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            oc[k] = __bfloat162float(y[base + lane + 32 * k]);
+            oc[k] = __bfloat162float(Packed ? y4.x[k] : y[base + lane + 32 * k]);
             float sp = oc[k] * oc[k];
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) sp += __shfl_xor_sync(0xffffffffu, sp, o);
+            for (int o = Packed ? 4 : 16; o > 0; o >>= 1) sp += __shfl_xor_sync(0xffffffffu, sp, o);
             w[k] = sp;
         }
-        const float ss = w[0] + w[1] + w[2] + w[3];
+        float ss;
+        if constexpr (Packed) {
+            // XOR 4, 2, 1 across lanes covers column offsets 16, 8, 4. Finish offsets 2 and 1 locally.
+            const float part = (w[0] + w[2]) + (w[1] + w[3]);
+            ss = __shfl_sync(0xffffffffu, part, 0) + __shfl_sync(0xffffffffu, part, 8) +
+                 __shfl_sync(0xffffffffu, part, 16) + __shfl_sync(0xffffffffu, part, 24);
+        } else ss = w[0] + w[1] + w[2] + w[3];
         const float inv = rsqrtf(ss / (float) S + eps);
+        Norm4<uint16_t> h4;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            const int col = lane + 32 * k;
-            const float zv = ld1(z + base + col);
-            const float val = oc[k] * inv * gamma[col] * (act == GdnGate::Silu ? zv * sigm(zv) : sigm(zv));
+            const int col = Packed ? lane * 4 + k : lane + 32 * k;
+            const float zv = Packed ? ld1(&z4.x[k]) : ld1(z + base + col);
+            const float val = oc[k] * inv * (Packed ? g4.x[k] : gamma[col]) * (act == GdnGate::Silu ? zv * sigm(zv) : sigm(zv));
             if constexpr (Out == NormOut::Half) {
                 if (y16) {
                     float f = val;
@@ -568,7 +620,9 @@ __global__ void __launch_bounds__(kNormWarps * 32) gdn_out_norm_token_kernel(con
                         f = __bfloat162float(__float2bfloat16_rn(val));
                         if (!isnan(f)) f = fminf(fmaxf(f, -65504.0f), 65504.0f);
                     }
-                    y16[base + col] = __half_as_ushort(__float2half_rn(f));
+                    const uint16_t h = __half_as_ushort(__float2half_rn(f));
+                    if constexpr (Packed) h4.x[k] = h;
+                    else y16[base + col] = h;
                 }
                 if (yn) yn[base + col] = val;
             } else if constexpr (Keep) {
@@ -580,15 +634,11 @@ __global__ void __launch_bounds__(kNormWarps * 32) gdn_out_norm_token_kernel(con
                 m = fmaxf(m, fabsf(__bfloat162float(bv)));
             }
         }
+        if constexpr (Packed && Out == NormOut::Half)
+            if (y16) reinterpret_cast<Norm4<uint16_t>*>(y16 + base)[lane] = h4;
     }
     if constexpr (Out != NormOut::Half) {
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-        if (lane == 0) red[warp] = m;
-        __syncthreads();
-        float amax = 0.0f;
-#pragma unroll
-        for (int i = 0; i < kNormWarps; ++i) amax = fmaxf(amax, red[i]);
+        float amax = prefill::i8::block_amax<kNormWarps * 32, false>(m, red);
         if (amax_out != nullptr) {   // the TP pass: this rank's amax only
             if (threadIdx.x == 0) amax_out[t] = amax;
             return;
@@ -602,8 +652,11 @@ __global__ void __launch_bounds__(kNormWarps * 32) gdn_out_norm_token_kernel(con
                 const int head = warp + i * kNormWarps;
                 if (head >= HV) break;
                 int8_t* row = reinterpret_cast<int8_t*>(codes) + (size_t) t * HV * S + (size_t) head * S;
+                if constexpr (Packed) prefill::i8::codes4(row + lane * 4, v[i][0], v[i][1], v[i][2], v[i][3], q);
+                else {
 #pragma unroll
-                for (int k = 0; k < 4; ++k) row[lane + 32 * k] = prefill::i8::code(v[i][k], q);
+                    for (int k = 0; k < 4; ++k) row[lane + 32 * k] = prefill::i8::code(v[i][k], q);
+                }
             }
         } else if constexpr (Out == NormOut::E4M3) {
             if (threadIdx.x == 0) scales[t] = amax / 448.0f;

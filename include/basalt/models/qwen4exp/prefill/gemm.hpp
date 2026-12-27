@@ -83,12 +83,7 @@ public:
                      int64_t ldy = 0);
 
     /// One Q8_0 output of `q8_multi`: ggml blocks [N][K / 32], Y rows ldy apart (0: N), FP32 or (StoreBF16) BF16.
-    struct Q8Out {
-        const void* W_blocks;
-        int64_t N;
-        void* Y;
-        int64_t ldy;
-    };
+    using Q8Out = prefill::q8::Projection;
     /// Products of one FP16 X [T][K] with Q8_0 matrices on the int8 tensor cores (prefill/q8_gemm.hpp): X rounded per
     /// 32 values into the bound plane once, each W's codes and scales moved into planes in the scratch (in row slices
     /// when it cannot hold them all), the FP32 sums stored, added or rounded once to BF16 by `epi`.

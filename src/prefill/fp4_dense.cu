@@ -220,7 +220,7 @@ __device__ __forceinline__ void tc_product(Shared& sh, int ct, int row_begin, in
         fence_reads_before_refill();
         sync_consumers();
         if (ct == 0) {
-            asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+            tc05::after_sync();
 #pragma unroll
             for (int k = 0; k < kK64; ++k) {
                 const void* sb = sh.b_scales[stage][0] + k * kBR * 4;

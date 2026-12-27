@@ -242,7 +242,9 @@ bool panel_use_stream_stores(int rows, int64_t ld, void* stream) {
 
 dim3 panel_score_grid(int rows, int n_tiles, void* stream) {
     const int groups = rows / 32;
-    const int workers = std::max(1, (multiprocessors((cudaStream_t) stream) * 2) / groups);
+    // On Thor use the fewest workers that fill whole waves of two blocks per SM.
+    const int wave = 2 * multiprocessors((cudaStream_t) stream);
+    const int workers = BASALT_CUDA_CC == 110 ? wave / std::gcd(groups, wave) : std::max(1, wave / groups);
     return dim3((unsigned) std::min(n_tiles, workers), (unsigned) groups);
 }
 

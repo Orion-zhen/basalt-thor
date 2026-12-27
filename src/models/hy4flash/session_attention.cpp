@@ -1,5 +1,8 @@
 // src/models/hy4flash/session_attention.cpp - Session attention, its single step and the indexer.
 #include "models/hy4flash/session_internal.hpp"
+#if BASALT_CUDA_CC == 110
+#include "basalt/prefill/w8a16_gemm.hpp"
+#endif
 
 namespace basalt::models::hy4flash {
 
@@ -47,15 +50,38 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
     MlaArgs a = mla_args(H, swa ? g_.rope_base_swa : g_.rope_base);
     a.row = m_.cache_format();
     bool gate_done = false;
+#if BASALT_CUDA_CC == 110
+    namespace wa = basalt::prefill::w8a16;
+    const int D = H * g_.v_dim, Q = H * g_.qk_dim;
+    const size_t group = (size_t) E * (g_.q_lora + D + kRowWidth);
+    // Select by prompt capacity, not step length. The FFN buffers retain the weights through the last partial step.
+    const bool use_w8a16 = big_bufs_ && arows_ >= 1024 &&
+                            (group + (size_t) g_.q_lora * Q) * 2 <= gu_bytes_ && (size_t) D * E * 2 <= h_bytes_ &&
+                            (size_t) arows_ * std::max({E, D, g_.q_lora}) * 2 <= q8_act_bytes_;
+    auto* x16 = static_cast<uint16_t*>(mmq_xq_);
+    auto plane = [](const DevTensor* w, int n, float* y) { return wa::Plane{w->ptr, w->q8_planes_scales, n, y}; };
+#endif
     if (phases & kQuery) {
         quant_n(R);
         const DevTensor* wqa = T(l, "attn_q_a.weight");
+        const DevTensor* wqb = T(l, "attn_q_b.weight");
         const DevTensor* wkv = T(l, "attn_kv_a_mqa.weight");
         const DevTensor* wgate = (phases & kOutput) ? T(l, "attn_gate.weight") : nullptr;
+#if BASALT_CUDA_CC == 110
+        if (use_w8a16 && wgate && wqa->q8_planes && wkv->q8_planes && wgate->q8_planes && wqb->q8_planes) {
+            auto* w16 = reinterpret_cast<uint16_t*>(gu_);
+            // KV's 576 columns end in a partial tile, so it goes last.
+            wa::gemm_planes(xn_, R, E, {plane(wqa, g_.q_lora, qa_), plane(wgate, D, gate_), plane(wkv, kRowWidth, kvraw_)},
+                            x16, w16, step == 0, stream_);
+            gate_done = true;
+            bk::rms_norm_rows(qa_, F(l, "attn_q_a_norm.weight"), qan_, R, g_.q_lora, g_.rms_eps, stream_);
+            wa::gemm_planes(qan_, R, g_.q_lora, {plane(wqb, Q, q_)}, x16, w16 + group, step == 0, stream_);
+        } else
+#endif
         if (win(R) && q8p_pair(wqa, wkv)) {
             q8p_mmvq_pair(wqa, wkv, xq_n_, qa_, g_.q_lora, kvraw_, rank + g_.rope_dim, E, R);
             bk::rms_norm_rows(qa_, F(l, "attn_q_a_norm.weight"), qan_, R, g_.q_lora, g_.rms_eps, stream_);
-            gemm(T(l, "attn_q_b.weight"), qan_, q_, g_.q_lora, H * g_.qk_dim, R);
+            gemm(wqb, qan_, q_, g_.q_lora, H * g_.qk_dim, R);
         } else if (!win(R) && R <= arows_ && xq_xn_ && q8_ok(wqa, E, g_.q_lora, R) && q8_ok(wkv, E, rank + g_.rope_dim, R)) {
             namespace q8 = basalt::prefill::q8;
             q8::quantize(xn_, R, E, E, xq_xn_, stream_);
@@ -77,11 +103,11 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
                 q8::gemm_segmented(segs, 2, E, xq_xn_, R, q8::Epilogue::Store, stream_);
             }
             bk::rms_norm_rows(qa_, F(l, "attn_q_a_norm.weight"), qan_, R, g_.q_lora, g_.rms_eps, stream_);
-            gemm(T(l, "attn_q_b.weight"), qan_, q_, g_.q_lora, H * g_.qk_dim, R);
+            gemm(wqb, qan_, q_, g_.q_lora, H * g_.qk_dim, R);
         } else {
             gemm_n(wqa, qa_, g_.q_lora, R);
             bk::rms_norm_rows(qa_, F(l, "attn_q_a_norm.weight"), qan_, R, g_.q_lora, g_.rms_eps, stream_);
-            gemm(T(l, "attn_q_b.weight"), qan_, q_, g_.q_lora, H * g_.qk_dim, R);
+            gemm(wqb, qan_, q_, g_.q_lora, H * g_.qk_dim, R);
             gemm_n(wkv, kvraw_, rank + g_.rope_dim, R);
         }
     }
@@ -126,8 +152,15 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
     // written and attended before the next (a row's cells and their order are the same: the bits are)
     const bool swa_steps = swa && !win(R) && R > kSwaStep && (phases & kCells) && (phases & kOutput) && !(phases & kTail);
     const float* kvn = F(l, "attn_kv_a_norm.weight");
+    const DevTensor* wout = T(l, "attn_output.weight");
+#if BASALT_CUDA_CC == 110
+    const bool grouped = use_w8a16 && bsegs_.empty() && gate_done && wout->q8_planes && E % 64 == 0 && !diag(l) &&
+                         a.row == KvRow::Fp16 && H % 32 == 0 && (phases & kAll) == kAll;
+#else
+    constexpr bool grouped = false;
+#endif
     if (phases & kCells) {
-    if (win(R)) {   // a window: the k_b product, the query rows and the cache rows in one launch (a segment's)
+    if (!grouped && win(R)) {   // a window: the k_b product, the query rows and the cache rows in one launch (a segment's)
         const void* kb = T(l, "attn_k_b.weight")->ptr;
         each_seg(pos0, R, [&](const Seg& sg) {
             uint8_t* cache = sg.s->cache_[(size_t) l];
@@ -138,7 +171,7 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
             else if (f32()) mla_query(kb, q, kv, kvn, a, pos_d, sg.rows, ring, qc, (float*) cache, stream_);
             else mla_query(kb, q, kv, kvn, a, pos_d, sg.rows, ring, qc, (uint16_t*) cache, stream_);
         });
-    } else {
+    } else if (!grouped) {
         uint8_t* cache = cache_[(size_t) l];
         heads_product(T(l, "attn_k_b.weight"), q_, g_.qk_dim, H * g_.qk_dim, H, rank, a.nope, R, qabs_);
         if (swa_steps) {}   // the window layer's rows go into its ring a piece at a time, each attended at once (below)
@@ -179,6 +212,32 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
     }
     }
     if (!(phases & (kOutput | kAttend))) return true;
+#if BASALT_CUDA_CC == 110
+    if (grouped) {
+        // The absorbed projection now writes straight into the query. Keep both expanded matrices in its old buffer.
+        auto* wk = reinterpret_cast<uint16_t*>(qabs_);
+        auto* wv = wk + H * rank * a.nope;
+        auto* qc = reinterpret_cast<uint16_t*>(qcur_);
+        auto* ol = reinterpret_cast<uint16_t*>(olat_);
+        wa::pack(q_, x16, R * Q, stream_);
+        wa::gemm_grouped(x16, T(l, "attn_k_b.weight")->ptr, R, H, a.nope, rank, g_.qk_dim, kRowWidth,
+                         qc, wk, step == 0, a.scale, nullptr, stream_);
+        const int chunk = swa ? kSwaStep : R;
+        for (int off = 0; off < R; off += chunk) {
+            RowSpans rs{meta_d_ + off, meta_d_ + arows_ + off};
+            if (!swa) {
+                rs.cells = icells_;
+                rs.cells_stride = cells_stride_;
+                rs.fill = meta_d_ + 2 * arows_;
+            }
+            mla_prefill(q_ + off * Q, kvraw_ + off * kRowWidth, kvn, a, (int) pos0 + off, std::min(chunk, R - off), ring,
+                        qc + off * H * kRowWidth, reinterpret_cast<uint16_t*>(cache_[l]), rs, F(l, "attn_sinks.weight"),
+                        ol + off * H * rank, stream_);
+        }
+        wa::gemm_grouped(ol, T(l, "attn_v_b.weight")->ptr, R, H, rank, g_.v_dim, rank, g_.v_dim,
+                         x16, wv, step == 0, 1.f, gate_, stream_);
+    } else
+#endif
     if (swa_steps) {
         const float* sinks = F(l, "attn_sinks.weight");
         uint8_t* cache = cache_[(size_t) l];
@@ -215,10 +274,19 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
         });
     }
     if (!(phases & kOutput)) return true;
-    heads_product(T(l, "attn_v_b.weight"), olat_, rank, H * rank, H, g_.v_dim, rank, R, vout_);
+    if (!grouped) heads_product(T(l, "attn_v_b.weight"), olat_, rank, H * rank, H, g_.v_dim, rank, R, vout_);
     if (diag(l)) dump("attn_kqv-" + std::to_string(l), vout_, (int64_t) R * H * g_.v_dim);
     if (!gate_done) gemm_n(T(l, "attn_gate.weight"), gate_, H * g_.v_dim, R);   // xn_ as the query phase quantized it
-    const DevTensor* wout = T(l, "attn_output.weight");
+#if BASALT_CUDA_CC == 110
+    if (use_w8a16 && wout->q8_planes && E % 64 == 0) {
+        if (!grouped) wa::pack(vout_, x16, R * D, stream_, gate_);
+        wa::gemm_packed(x16, R, D, {plane(wout, E, attn_raw_)}, reinterpret_cast<uint16_t*>(h_), step == 0, stream_);
+        if (diag(l)) {
+            mul_sigmoid(gate_, vout_, R * D, stream_);
+            dump("attn_gated-" + std::to_string(l), vout_, (int64_t) R * D);
+        }
+    } else
+#endif
     if (!win(R) && !diag(l) && R <= arows_ && q8_ok(wout, H * g_.v_dim, E, R)) {
         namespace q8 = basalt::prefill::q8;
         mul_sigmoid_q8_planes(gate_, vout_, R, H * g_.v_dim, mmq_xq_, stream_);

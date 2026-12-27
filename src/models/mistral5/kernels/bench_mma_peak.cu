@@ -36,7 +36,7 @@ __global__ void __launch_bounds__(kThreads) mma_peak_kernel(float* __restrict__ 
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     __syncthreads();
     if (tid == 0) {
-        asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+        tc05::after_sync();
         for (unsigned long long it = 0; it < iters; ++it) tc05::mx<true>(state.base, a, b, sa, sb, it != 0);
         tc05::commit(state.done);
     }

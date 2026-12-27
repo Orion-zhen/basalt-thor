@@ -26,6 +26,39 @@ __device__ __forceinline__ uint8_t block_scale(float amax, float& inv) {
     return sb;
 }
 
+__device__ __forceinline__ unsigned pack_e4m3x4(float4 v, float inv) {
+    const auto lo = __nv_cvt_float2_to_fp8x2(make_float2(v.x * inv, v.y * inv), __NV_SATFINITE, __NV_E4M3);
+    const auto hi = __nv_cvt_float2_to_fp8x2(make_float2(v.z * inv, v.w * inv), __NV_SATFINITE, __NV_E4M3);
+    return (unsigned) lo | ((unsigned) hi << 16);
+}
+
+#if BASALT_CUDA_CC == 110
+// One lane owns a complete block in two TMEM fragments. Write one aligned sector and its UE8M0 scale.
+__device__ __forceinline__ void put_block32(const float v[2][16], uint8_t* codes, uint8_t* scale) {
+    float m[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float* p = v[i / 4] + (i % 4) * 4;
+        m[i] = fmaxf(fmaxf(fabsf(p[0]), fabsf(p[1])), fmaxf(fabsf(p[2]), fabsf(p[3])));
+    }
+#pragma unroll
+    for (int d = 4; d; d >>= 1)
+#pragma unroll
+        for (int i = 0; i < d; ++i) m[i] = fmaxf(m[i], m[i + d]);
+    float inv;
+    *scale = block_scale(m[0], inv);
+    unsigned q[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float* p = v[i / 4] + (i % 4) * 4;
+        q[i] = pack_e4m3x4(make_float4(p[0], p[1], p[2], p[3]), inv);
+    }
+    asm volatile("st.global.v8.b32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};"
+                 :: "l"(codes), "r"(q[0]), "r"(q[1]), "r"(q[2]), "r"(q[3]),
+                    "r"(q[4]), "r"(q[5]), "r"(q[6]), "r"(q[7]) : "memory");
+}
+#endif
+
 // A warp writes one aligned block of 32 consecutive values to the activation planes.
 __device__ __forceinline__ void put_block(float v, void* planes, size_t col, int rows, int width) {
     float amax = fabsf(v);

@@ -40,6 +40,10 @@ void router_logits_bf16(const float* x, const uint16_t* gate, int n_tokens, cons
 /// Target gate: one to four 3072-wide rows by 512 BF16 experts (router_logits_bf16's bits). The gate is read-only and
 /// independent of all preceding work: it is staged before the launch dependency.
 void router_logits_3072(const float* x, const uint16_t* gate, int rows, float* logits, void* stream);
+#if BASALT_CUDA_CC == 110
+/// Prompt product for 512 BF16 experts of width 3072. Uses three BF16 terms and K32 partials, not the decode sum order.
+void router_logits_3072_prefill(const float* x, const uint16_t* gate, int tokens, float* logits, void* stream);
+#endif
 /// router_logits_bf16 with the launch chosen: `blocks` 0 the plain call's pick; -1 the row-at-a-time kernel; above 0 the
 /// register-cached kernel (n_embd 3072 or 5120) with that many blocks along the experts. Every choice gives the same bits; a
 /// test and a microbench pick among them.

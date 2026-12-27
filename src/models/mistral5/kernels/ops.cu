@@ -562,14 +562,15 @@ __global__ void __launch_bounds__(256) gdp_gram_kernel(const float* __restrict__
 // gdp_scan_kernel's recurrence for a prompt slice: a row's dots of the state with k_0..k_{n-1} and q are taken together
 // before the row's steps (the state before the steps, decayed after the sum), the steps' coupling is the inner products
 // of gdp_gram: step j sees k_j . s + sum_{i<j} d_i (k_i . k_j), and the output is q . s + sum_j d_j (k_j . q).
-// A state row (kGdpK values) is spread over 8 lanes, 16 values each (4 float4 chunks, chunk c of lane p at c * 8 + p), a warp
-// holds 4 value rows, a block 16 or 32 value rows of one head. A producer warp feeds them: separate lanes copy each row's q, k's,
+// Eight lanes share a state row, four float4 chunks per lane. On Thor each group updates two rows with the same
+// keys and coefficients. A block covers 16 or 32 rows of one head. Separate producer lanes copy each row's q, k's,
 // record and the block's v values to a ring of kScanStages rows in shared memory with bulk copies and an mbarrier a row, the
 // consumers' arrivals on a second one freeing the slot; the consumers' per-row reads are shared-memory ones and their 8
 // lanes' dots are summed in 3 shuffle steps.
 constexpr int kScanStages = 8;
 constexpr int kScanRec = 16;    // a row's decay, betas and inner products
-constexpr int kScanRowsWarp = 4;
+constexpr int kScanValues = BASALT_CUDA_CC == 110 ? 2 : 1;
+constexpr int kScanRowsWarp = 4 * kScanValues;
 
 __device__ __forceinline__ uint32_t su32(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void mbar_init(uint64_t* b, int n) {
@@ -645,27 +646,20 @@ gdp_scan_prompt_kernel(const float* __restrict__ conv, int64_t ld, const float* 
     const int vl = wl * kScanRowsWarp + rl, v = v0 + vl;
     const float* srow = state + ((size_t) h * kGdpV + v) * kGdpK;
     float* orow = state_out + ((size_t) h * kGdpV + v) * kGdpK;
-    float s[16];
+    float states[kScanValues][16];
 #pragma unroll
-    for (int c = 0; c < 4; ++c) {
-        const float4 t = *reinterpret_cast<const float4*>(srow + (c * 8 + part) * 4);
-        s[4 * c] = t.x, s[4 * c + 1] = t.y, s[4 * c + 2] = t.z, s[4 * c + 3] = t.w;
-    }
-    const float qscale = 1.0f / sqrtf((float) kGdpK);
-    for (int r = 0; r < rows; ++r) {
-        const int sl = r % kScanStages;
-        mbar_wait(full + sl, (r / kScanStages) & 1);
-        const float* row = stage + (size_t) sl * RS;
-        // Read the coefficients with the keys so their latency overlaps the state dots.
-        float sc[kScanRec];
+    for (int i = 0; i < kScanValues; ++i)
 #pragma unroll
-        for (int i = 0; i < kScanRec / 4; ++i) {
-            const float4 t4 = *reinterpret_cast<const float4*>(row + REC + i * 4);
-            sc[4 * i] = t4.x, sc[4 * i + 1] = t4.y, sc[4 * i + 2] = t4.z, sc[4 * i + 3] = t4.w;
+        for (int c = 0; c < 4; ++c) {
+            const float4 t = *reinterpret_cast<const float4*>(srow + i * 4 * kGdpK + (c * 8 + part) * 4);
+            auto& s = states[i];
+            s[4 * c] = t.x, s[4 * c + 1] = t.y, s[4 * c + 2] = t.z, s[4 * c + 3] = t.w;
         }
+    const float qscale = 1.0f / sqrtf((float) kGdpK);
+    const auto update = [&](float (&s)[16], const float* row, const float* sc, int r, int offset) {
         float values[N];
 #pragma unroll
-        for (int j = 0; j < N; ++j) values[j] = row[VOFF + j * kScanBlkRows + vl];
+        for (int j = 0; j < N; ++j) values[j] = row[VOFF + j * kScanBlkRows + vl + offset];
         float x[N + 1];
 #pragma unroll
         for (int j = 0; j <= N; ++j) {
@@ -693,7 +687,7 @@ gdp_scan_prompt_kernel(const float* __restrict__ conv, int64_t ld, const float* 
         float o = decay * x[N];
 #pragma unroll
         for (int j = 0; j < N; ++j) o += d[j] * sc[1 + N + N * (N - 1) / 2 + j];
-        if (part == 0 && out) out[((size_t) r * heads + h) * kGdpV + v] = o * qscale;
+        if (part == 0 && out) out[((size_t) r * heads + h) * kGdpV + v + offset] = o * qscale;
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
             float a[4] = {s[4 * c] * decay, s[4 * c + 1] * decay, s[4 * c + 2] * decay, s[4 * c + 3] * decay};
@@ -704,13 +698,32 @@ gdp_scan_prompt_kernel(const float* __restrict__ conv, int64_t ld, const float* 
             }
             s[4 * c] = a[0], s[4 * c + 1] = a[1], s[4 * c + 2] = a[2], s[4 * c + 3] = a[3];
         }
+    };
+    for (int r = 0; r < rows; ++r) {
+        const int sl = r % kScanStages;
+        mbar_wait(full + sl, (r / kScanStages) & 1);
+        const float* row = stage + (size_t) sl * RS;
+        // Read the coefficients with the keys so their latency overlaps the state dots.
+        float sc[kScanRec];
+#pragma unroll
+        for (int i = 0; i < kScanRec / 4; ++i) {
+            const float4 t4 = *reinterpret_cast<const float4*>(row + REC + i * 4);
+            sc[4 * i] = t4.x, sc[4 * i + 1] = t4.y, sc[4 * i + 2] = t4.z, sc[4 * i + 3] = t4.w;
+        }
+#pragma unroll
+        for (int i = 0; i < kScanValues; ++i) update(states[i], row, sc, r, i * 4);
         // Order every consumer's shared reads before the producer refills this slot.
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         mbar_arrive(empty + sl);
     }
 #pragma unroll
-    for (int c = 0; c < 4; ++c)
-        *reinterpret_cast<float4*>(orow + (c * 8 + part) * 4) = make_float4(s[4 * c], s[4 * c + 1], s[4 * c + 2], s[4 * c + 3]);
+    for (int i = 0; i < kScanValues; ++i)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const auto& s = states[i];
+            *reinterpret_cast<float4*>(orow + i * 4 * kGdpK + (c * 8 + part) * 4) =
+                make_float4(s[4 * c], s[4 * c + 1], s[4 * c + 2], s[4 * c + 3]);
+        }
 }
 
 // A warp per (row, head): kGdpV values, 2 a lane.
@@ -981,8 +994,8 @@ void gdp_scan_prompt(const float* conv, int64_t ld, const float* ab, int64_t ld_
         default: throw std::runtime_error("mistral5 gdp_scan_prompt: 1 to 4 Householder steps");
         }
     };
-    if (wide) go.template operator()<8>();
-    else go.template operator()<4>();
+    if (wide) go.template operator()<32 / kScanRowsWarp>();
+    else go.template operator()<16 / kScanRowsWarp>();
     check("gdp_scan_prompt");
 }
 

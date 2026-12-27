@@ -122,8 +122,15 @@ void products(const mx::BlobTable& t, const Dev& d, const int32_t* bounds, int64
     mx::Product gu;
     gu.blobs = d.blobs; gu.w_rows = 2 * F; gu.w_cols = H; gu.n = t.n; gu.act = xa; gu.act_rows = tokens;
     gu.bounds = bounds; gu.blk_off = d.blk; gu.blocks = blocks; gu.ids = src; gu.dst = hf; gu.ld_dst = F; gu.swiglu = true;
-    mx::run(gu, nullptr);
-    mx::quantize_range(hf, F, F, ha, rows_total, bounds, bounds + t.n, max_rows, nullptr);
+#if BASALT_CUDA_CC == 110
+    if (!hf) {
+        mx::run_swiglu_quantized(gu, ha, rows_total, nullptr);
+    } else
+#endif
+    {
+        mx::run(gu, nullptr);
+        mx::quantize_range(hf, F, F, ha, rows_total, bounds, bounds + t.n, max_rows, nullptr);
+    }
     mx::Product dn;
     dn.blobs = d.blobs; dn.w_off = kGu; dn.w_rows = H; dn.w_cols = F; dn.n = t.n; dn.act = ha; dn.act_rows = rows_total;
     dn.bounds = bounds; dn.blk_off = d.blk; dn.blocks = blocks; dn.dst = dm; dn.ld_dst = H;
@@ -327,8 +334,19 @@ int main(int argc, char** argv) {
         a.n = 3; b.n = 2;
         for (int j = 0; j < 3; ++j) a.blob[j] = t.blob[j];
         for (int j = 0; j < 2; ++j) b.blob[j] = t.blob[3 + j];
-        products(a, d, dbounds, bounds[3] - row0, dxa, tokens, dsrc, dhf, dha, rows_total, dm2);
-        products(b, d, dbounds + 3, bounds[n] - bounds[3], dxa, tokens, dsrc, dhf, dha, rows_total, dm2);
+        float* split_h = dhf;
+#if BASALT_CUDA_CC == 110
+        split_h = nullptr;
+        ck(cudaMemset(dha, 0x5A, ha.size()), "clear H planes");
+#endif
+        products(a, d, dbounds, bounds[3] - row0, dxa, tokens, dsrc, split_h, dha, rows_total, dm2);
+        products(b, d, dbounds + 3, bounds[n] - bounds[3], dxa, tokens, dsrc, split_h, dha, rows_total, dm2);
+#if BASALT_CUDA_CC == 110
+        std::vector<uint8_t> fused(ha.size());
+        ck(cudaMemcpy(fused.data(), dha, ha.size(), cudaMemcpyDeviceToHost), "fused H planes");
+        std::printf("  fused SwiGLU vs quantize_range: H planes %s\n", fused == ha ? "bitwise equal" : "DIFFER");
+        fails += fused != ha;
+#endif
         ck(cudaDeviceSynchronize(), "split");
         std::vector<float> dmb((size_t) rows * H);
         ck(cudaMemcpy(dmb.data(), dm2 + (size_t) row0 * H, dmb.size() * 4, cudaMemcpyDeviceToHost), "dm2");

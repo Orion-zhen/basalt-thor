@@ -42,6 +42,12 @@ __global__ void gr_norm_rs_kernel(const float* __restrict__ R, const float* __re
     }
 }
 template <class RT>
+__device__ __forceinline__ float gr_gate(float x) {
+    if constexpr (BASALT_CUDA_CC == 110 && Q4_SHAPE == kA3b && sizeof(RT) == 2)
+        return __fdividef(1.0f, 1.0f + __expf(-x));
+    return sigm(x);
+}
+template <class RT>
 __global__ void gr_mix_r_kernel(const RT* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w,
                                 const float* __restrict__ g, float* __restrict__ mixed, uint16_t* __restrict__ mixed16,
                                 int64_t T, uint16_t* __restrict__ mixed_h, uint16_t* __restrict__ mixed16_lo) {
@@ -53,7 +59,7 @@ __global__ void gr_mix_r_kernel(const RT* __restrict__ R, const float* __restric
     for (int c = 0; c < HC; ++c) {
         const int64_t j = t * D + c * N + d;
         const float x = rv(R[j]) * rs[t * HC + c] * w[c * N + d];   // gr_norm_kernel's value, bit for bit
-        s = fmaf(x, sigm(g[j]), s);
+        s = fmaf(x, gr_gate<RT>(g[j]), s);
     }
     s /= (float) HC;
     if (mixed) mixed[i] = s;
@@ -127,12 +133,14 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
         }
         um_commit();
     };
+    // On Thor, skip the extra R prefetch for BF16 A3B slices and unroll the eight K tiles.
+    constexpr bool thor = BASALT_CUDA_CC == 110 && Q4_SHAPE == kA3b && sizeof(RT) == 2;
     // the residual rows the mix reads, into L2 while the product runs
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const int id = tid + i * 256;
         const int64_t t = t0 + (id >> 2);
-        if (t < T) asm volatile("prefetch.global.L2 [%0];\n" ::"l"(R + t * D + (id & 3) * N + d0));
+        if (!thor && t < T) asm volatile("prefetch.global.L2 [%0];\n" ::"l"(R + t * D + (id & 3) * N + d0));
     }
     float acc[2][HC][2][4];
 #pragma unroll
@@ -145,7 +153,7 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
                 for (int e = 0; e < 4; ++e) acc[mt][c][db][e] = 0.0f;
 #pragma unroll
     for (int s = 0; s < UM_ST - 1; ++s) load(s, s);
-#pragma unroll 1
+#pragma unroll (thor ? UM_KT : 1)
     for (int kt = 0; kt < UM_KT; ++kt) {
         asm volatile("cp.async.wait_group %0;\n" ::"n"(UM_ST - 2));
         __syncthreads();
@@ -171,6 +179,11 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
     }
     // um_col puts the same lane's two pairs next to each other in the residual and output rows.
     const int g = lane >> 2, q = lane & 3;
+    float4 norm[HC];
+    if constexpr (thor) {
+#pragma unroll
+        for (int c = 0; c < HC; ++c) norm[c] = *reinterpret_cast<const float4*>(w + c * N + d0 + wn * 16 + 4 * q);
+    }
 #pragma unroll
     for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
@@ -181,15 +194,23 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
             const float rsc[HC] = {r4.x, r4.y, r4.z, r4.w};
             const int d = d0 + wn * 16 + 4 * q;
             float s4[4] = {};
+            // Issue the four stream reads together.
+            auto residual = [&](int c) { return rv4(R + t * D + c * N + d); };
+            float4 rr[HC];
+            if constexpr (thor) {
+#pragma unroll
+                for (int c = 0; c < HC; ++c) rr[c] = residual(c);
+            }
 #pragma unroll
             for (int c = 0; c < HC; ++c) {
-                const float4 r = rv4(R + t * D + c * N + d);
-                const float4 wv = *reinterpret_cast<const float4*>(w + c * N + d);
+                const float4 r = thor ? rr[c] : residual(c);
+                const float4 wv = thor ? norm[c] : *reinterpret_cast<const float4*>(w + c * N + d);
                 const float rv[4] = {r.x, r.y, r.z, r.w}, wv4[4] = {wv.x, wv.y, wv.z, wv.w};
+                auto gate = [&](int j) { return acc[mt][c][j >> 1][rh * 2 + (j & 1)]; };
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const float x = rv[j] * rsc[c] * wv4[j];
-                    s4[j] = fmaf(x, sigm(acc[mt][c][j >> 1][rh * 2 + (j & 1)]), s4[j]);
+                    s4[j] = fmaf(x, gr_gate<RT>(gate(j)), s4[j]);
                 }
             }
 #pragma unroll
@@ -248,6 +269,7 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
                                                             uint16_t* __restrict__ mixed16,
                                                             uint16_t* __restrict__ mixed_h, int64_t T) {
     extern __shared__ __align__(16) uint16_t um_smem[];
+    constexpr bool thor = BASALT_CUDA_CC == 110 && Q4_SHAPE == kA3b && F8;
     constexpr int RW = LR / 2;                        // a row in 16-bit units
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int wm = warp & 3, wn = warp >> 2;          // a warp: 32 tokens x 16 columns d, all HC streams
@@ -276,7 +298,7 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
     for (int i = 0; i < 2; ++i) {
         const int id = tid + i * 256;
         const int64_t t = t0 + (id >> 2);
-        if (t < T) asm volatile("prefetch.global.L2 [%0];\n" ::"l"(R + t * D + (id & 3) * N + d0));
+        if (!thor && t < T) asm volatile("prefetch.global.L2 [%0];\n" ::"l"(R + t * D + (id & 3) * N + d0));
     }
     using Acc = std::conditional_t<F8, float, int>;
     Acc acc[2][HC][2][4];
@@ -290,7 +312,7 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
                 for (int e = 0; e < 4; ++e) acc[mt][c][db][e] = 0;
 #pragma unroll
     for (int s = 0; s < UM_ST - 1; ++s) load(s, s);
-#pragma unroll 1
+#pragma unroll (thor ? UQ_KT : 1)
     for (int kt = 0; kt < UQ_KT; ++kt) {
         asm volatile("cp.async.wait_group %0;\n" ::"n"(UM_ST - 2));
         __syncthreads();
@@ -354,7 +376,7 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
                 for (int j = 0; j < 4; ++j) {
                     const float gj = (float) acc[mt][c][j >> 1][rh * 2 + (j & 1)] * sa * sw[j];
                     const float xj = rv4[j] * rsc[c] * wv4[j];
-                    s4[j] = fmaf(xj, sigm(gj), s4[j]);
+                    s4[j] = fmaf(xj, gr_gate<uint16_t>(gj), s4[j]);
                 }
             }
 #pragma unroll
@@ -461,6 +483,12 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
         }
         __syncthreads();
     }
+    // A3B has one chunk per thread. On Thor issue its bo read alongside R, before the sigmoid.
+    constexpr bool thor = BASALT_CUDA_CC == 110 && Q4_SHAPE == kA3b;
+    constexpr bool thor_write = thor && WRITE && !COMB;
+    auto load_bo = [&](int i) { return __ldcs(reinterpret_cast<const uint4*>(bo + t * N + i * 8)); };
+    uint4 bo8;
+    if constexpr (thor_write) bo8 = load_bo(gt);
     float sc = 0.0f;
     if (WRITE) sc = 2.0f * sigm(inj[t * HC + c] / (float) HC);
     float v[HR_P][8];
@@ -480,17 +508,28 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
                 const float4 b1 = *reinterpret_cast<const float4*>(sh_bo + i * 8 + 4);
                 bb[0] = b0.x; bb[1] = b0.y; bb[2] = b0.z; bb[3] = b0.w; bb[4] = b1.x; bb[5] = b1.y; bb[6] = b1.z; bb[7] = b1.w;
             } else {
-                const uint4 bu = __ldcs(reinterpret_cast<const uint4*>(bo + t * N + i * 8));
+                const uint4 bu = thor_write ? bo8 : load_bo(i);
                 const uint32_t bw[4] = {bu.x, bu.y, bu.z, bu.w};
 #pragma unroll
                 for (int e = 0; e < 8; ++e) bb[e] = bfv((uint16_t) (bw[e >> 1] >> ((e & 1) * 16)));
             }
             uint32_t o[4] = {0u, 0u, 0u, 0u};
+            if constexpr (thor) {
 #pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const uint16_t h = bf(fmaf(bb[e], sc, v[p][e]));
-                v[p][e] = bfv(h);
-                o[e >> 1] |= (uint32_t) h << ((e & 1) * 16);
+                for (int e = 0; e < 4; ++e) {
+                    const float x = fmaf(bb[2 * e], sc, v[p][2 * e]);
+                    const float y = fmaf(bb[2 * e + 1], sc, v[p][2 * e + 1]);
+                    o[e] = kernels::pack_bf16x2(x, y);
+                    v[p][2 * e] = bfv((uint16_t) o[e]);
+                    v[p][2 * e + 1] = bfv((uint16_t) (o[e] >> 16));
+                }
+            } else {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const uint16_t h = bf(fmaf(bb[e], sc, v[p][e]));
+                    v[p][e] = bfv(h);
+                    o[e >> 1] |= (uint32_t) h << ((e & 1) * 16);
+                }
             }
             *reinterpret_cast<uint4*>(r + i * 8) = make_uint4(o[0], o[1], o[2], o[3]);
         }
@@ -500,8 +539,17 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
     ss = warp_sum(ss);
     if (lane == 0) sh_ss[wg] = ss;
     __syncthreads();
-    const float rs = rsqrtf(warp_sum(lane < 8 ? sh_ss[c * 8 + lane] : 0.0f) / (float) N + eps);
+    if constexpr (thor_write || (thor && F8)) {
+        // Repeat the eight warp sums in each subgroup, skipping only warp_sum's two additions of zero.
+        ss = sh_ss[c * 8 + (lane & 7)];
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o, 8);
+    } else {
+        ss = warp_sum(lane < 8 ? sh_ss[c * 8 + lane] : 0.0f);
+    }
+    const float rs = rsqrtf(ss / (float) N + eps);
     if (gt == 0) rs_out[row] = rs;
+    const bool need_amax = !thor_write || xq != nullptr;
     float amax = 0.0f, dot[HC];
 #pragma unroll
     for (int j = 0; j < HC; ++j) dot[j] = 0.0f;
@@ -516,7 +564,7 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
             v[p][e] = v[p][e] * rs * ww[e];
-            amax = fmaxf(amax, fabsf(v[p][e]));
+            if (need_amax) amax = fmaxf(amax, fabsf(v[p][e]));
         }
 #pragma unroll
         for (int j = 0; j < HC; ++j) {
@@ -525,19 +573,31 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
 #pragma unroll
             for (int e = 0; e < 8; ++e) dot[j] = fmaf(v[p][e], bfv((uint16_t) (uw[e >> 1] >> ((e & 1) * 16))), dot[j]);
         }
-        if (xn16) {
-            uint32_t o[4] = {0u, 0u, 0u, 0u};
+        if (!(thor && F8) && xn16) {
+            auto* dst = reinterpret_cast<uint4*>(xn16 + row * N + i * 8);
+            if constexpr (thor) {
+                *dst = kernels::pack_bf16x8(v[p]);
+            } else {
+                uint32_t o[4] = {};
 #pragma unroll
-            for (int e = 0; e < 8; ++e) o[e >> 1] |= (uint32_t) bf(v[p][e]) << ((e & 1) * 16);
-            *reinterpret_cast<uint4*>(xn16 + row * N + i * 8) = make_uint4(o[0], o[1], o[2], o[3]);
+                for (int e = 0; e < 8; ++e) o[e >> 1] |= (uint32_t) bf(v[p][e]) << ((e & 1) * 16);
+                *dst = make_uint4(o[0], o[1], o[2], o[3]);
+            }
         }
     }
-    amax = warp_max(amax);
-    if (lane == 0) sh_m[wg] = amax;
+    if (need_amax) {
+        amax = thor && F8 ? i8::warp_amax(amax) : warp_max(amax);
+        if (lane == 0) sh_m[wg] = amax;
+    }
+    if constexpr (thor && F8) {
+        const float d = kernels::warp_row_sum(dot, lane);
+        if (lane % 8 == 0) sh_d[lane / 8][wg] = d;
+    } else {
 #pragma unroll
-    for (int j = 0; j < HC; ++j) {
-        const float d = warp_sum(dot[j]);
-        if (lane == 0) sh_d[j][wg] = d;
+        for (int j = 0; j < HC; ++j) {
+            const float d = warp_sum(dot[j]);
+            if (lane == 0) sh_d[j][wg] = d;
+        }
     }
     __syncthreads();
     if (wg < HC) {

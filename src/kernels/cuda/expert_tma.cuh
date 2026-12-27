@@ -34,12 +34,16 @@ struct TmaCfg {
     static constexpr int KC = K / KS_;
     /// a staged activation row's stride (a row and 16 or 64 bytes more: no bank conflicts)
     static constexpr int AST = F32 ? KS_ / 16 * kTmaGroupF32 + 64 : 2 * KS_ + 16;
-    static constexpr int W_SLOT = ROWS * RS, A_SLOT = DirectA ? 0 : TT * AST;
+    static constexpr bool Bulk = KC == 1 && PW == 1 && !F32;
+    // Skew full-K rows that would otherwise start in the same shared-memory bank in every quad.
+    static constexpr bool Skew = BASALT_CUDA_CC == 110 && Bulk && !DirectA && RS % 128 == 0;
+    static constexpr int W_STRIDE = RS + (Skew ? 16 : 0);
+    static constexpr int W_SLOT = ROWS * W_STRIDE, A_SLOT = DirectA ? 0 : TT * AST;
     static constexpr int HDR = DirectA ? 16 + TT * 4 : 16;  ///< {group, first entry, entries} + direct-activation row map
     static constexpr int SLOT = W_SLOT + A_SLOT + HDR;
     static constexpr int SMEM = NS * SLOT + 2 * NS * 8;
     static_assert(K % KS_ == 0 && TT % 8 == 0 && TT <= 32 && ROWS <= 256 && SLOT % 16 == 0, "tile shape");
-    static_assert(!DirectA || (KC == 1 && PW == 1 && !F32), "direct activations require full-K single-producer f16");
+    static_assert(!DirectA || Bulk, "direct activations require full-K single-producer f16");
     static_assert(SMEM <= 99 * 1024, "stages fit an SM's shared memory");
 };
 
@@ -108,8 +112,8 @@ __device__ __forceinline__ void consume(uint8_t* smem, uint64_t* full, uint64_t*
 #pragma unroll
         for (int h = 0; h < C::KS / 64; ++h) {
             uint32_t pa[8], pb[8];
-            decode_row<kNvfp4>(W + ra * C::RS, 0, h, c, pa);
-            decode_row<kNvfp4>(W + rb * C::RS, 0, h, c, pb);
+            decode_row<kNvfp4>(W + ra * C::W_STRIDE, 0, h, c, pa);
+            decode_row<kNvfp4>(W + rb * C::W_STRIDE, 0, h, c, pb);
             uint4 b[NB][2];
 #pragma unroll
             for (int nb = 0; nb < NB; ++nb) {
@@ -188,14 +192,16 @@ __device__ __forceinline__ int produce_item(uint8_t* smem, uint64_t* full, uint6
         bar_wait(empty + s, ph ^ 1u);
         uint8_t* W = smem + s * C::SLOT;
         uint8_t* A = W + C::W_SLOT;
-        if constexpr (C::KC == 1 && C::PW == 1 && !C::F32) {
+        if constexpr (C::Bulk) {
             static_assert(((C::ROWS * C::RS) & 15) == 0 && (!GU || (((C::ROWS / 2) * C::RS) & 15) == 0),
                           "16-byte bulk copy");
             if (pw == 0 && lane == 0) {
                 int* hd = reinterpret_cast<int*>(A + C::A_SLOT);
                 hd[0] = gi; hd[1] = e0; hd[2] = n;
                 const uint64_t pol = evict_first_policy();
-                if constexpr (GU) {
+                if constexpr (C::Skew) {
+                    bar_expect_tx(full + s, C::ROWS * C::RS);
+                } else if constexpr (GU) {
                     constexpr uint32_t half_b = (C::ROWS / 2) * C::RS;
                     const size_t row_off = (size_t) (rblk * C::ROWS / 2) * C::ROWB;
                     bar_expect_tx(full + s, 2 * half_b);
@@ -207,6 +213,10 @@ __device__ __forceinline__ int produce_item(uint8_t* smem, uint64_t* full, uint6
                     bulk_g2s(W, blob + L.down_off + (size_t) (rblk * C::ROWS) * C::ROWB, tot_b, full + s, pol);
                 }
                 if constexpr (!C::DirectA) bar_arrive(full + s);
+            }
+            if constexpr (C::Skew) {
+                for (int r = lane; r < C::ROWS; r += 32)
+                    bulk_g2s(W + r * C::W_STRIDE, rowbase(r), C::RS, full + s, evict_first_policy());
             }
             if constexpr (C::DirectA && GU) {
                 if (lane < n) reinterpret_cast<int*>(A)[4 + lane] = P.tok[e0 + lane];

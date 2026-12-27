@@ -1,7 +1,15 @@
 // src/models/hy4flash/session_moe.cpp - Session FFN and MoE: tier opening, the MoE head and tail, replayed and batched layers, and the fp4 checks.
 #include "models/hy4flash/session_internal.hpp"
+#if BASALT_CUDA_CC == 110
+#include "basalt/prefill/w8a16_gemm.hpp"
+#endif
 
 namespace basalt::models::hy4flash {
+
+#if BASALT_CUDA_CC == 110
+namespace wa = basalt::prefill::w8a16;
+static wa::Plane plane(const DevTensor* w, int n, float* y) { return {w->ptr, w->q8_planes_scales, n, y}; }
+#endif
 
 bool Session::ffn(int l, int R, std::string& err, bool fuse_tail) {
     q8_sc_reset();
@@ -16,6 +24,18 @@ bool Session::ffn(int l, int R, std::string& err, bool fuse_tail) {
             xn_ = xn0 + (size_t) off * E;
             mlp_ = ml0 + (size_t) off * E;
             float *gate = gu_, *up = gu_ + (size_t) n * g_.n_ff;
+#if BASALT_CUDA_CC == 110
+            const int F = g_.n_ff;
+            if (big_bufs_ && arows_ >= 1024 && E % 64 == 0 && wg->q8_planes && wu->q8_planes && wdn->q8_planes && F % 256 == 0 &&
+                (size_t) 4 * F * E <= pair_rows_bytes_ && (size_t) 2 * F * E <= h_bytes_ && (size_t) 2 * arows_ * F <= q8_act_bytes_) {
+                auto* x16 = static_cast<uint16_t*>(mmq_xq_);
+                wa::gemm_planes(xn_, n, E, {plane(wg, F, gate), plane(wu, F, up)}, x16,
+                                reinterpret_cast<uint16_t*>(pair_rows_), off == 0, stream_);
+                wa::pack(up, x16, n * F, stream_, gate, true);
+                wa::gemm_packed(x16, n, F, {plane(wdn, E, mlp_)}, reinterpret_cast<uint16_t*>(h_), off == 0, stream_);
+                continue;
+            }
+#endif
             if (!win(n) && xq_xn_ && q8_ok(wg, E, g_.n_ff, n) && q8_ok(wu, E, g_.n_ff, n)) {
                 namespace q8 = basalt::prefill::q8;
                 q8::quantize(xn_, n, E, E, xq_xn_, stream_);
@@ -150,6 +170,16 @@ bool Session::moe(int l, int R, std::string& err, bool fuse_tail) {
     }
     if (diag(l)) dump("moe_lat-" + std::to_string(l), lat_out_, (int64_t) R * L);
     if (diag(l)) dump("xlat-" + std::to_string(l), xlat_, (int64_t) R * L);
+#if BASALT_CUDA_CC == 110
+    const DevTensor* wr = T(l, "ffn_routed_up.weight");
+    if (batched && big_bufs_ && arows_ >= 1024 && E % 64 == 0 && wr->q8_planes && L % 64 == 0 && (size_t) 2 * L * E <= h_bytes_ &&
+        (size_t) rows_ * L <= (size_t) 2 * arows_ * max_heads_ * kRowWidth) {
+        wa::gemm_planes(lat_out_, R, L, {plane(wr, E, moe_out_)}, reinterpret_cast<uint16_t*>(qcur_),
+                        reinterpret_cast<uint16_t*>(h_), true, stream_);
+        if (!fuse_tail) add_vectors(moe_out_, sh_, mlp_, R * E, stream_);
+        return true;
+    }
+#endif
     if (fuse_tail) gemm(T(l, "ffn_routed_up.weight"), lat_out_, moe_out_, g_.n_latent, g_.n_embd, R);
     else moe_tail(l, R);
     return true;
@@ -172,6 +202,12 @@ void Session::moe_head(int l, int R, bool prompt) {
         ra.prior = lossy_->route_prior();
     }
     const DevTensor* gate = T(l, "ffn_gate_inp.weight");
+#if BASALT_CUDA_CC == 110
+    if (prompt && big_bufs_ && arows_ >= 512 && E == 3072 && g_.n_expert == 512 && gate->type == 30) {
+        bk::router_logits_3072_prefill(xn_, (const uint16_t*) gate->ptr, R, rlog_, stream_);
+        bk::router_select(rlog_, F(l, "exp_probs_b.bias"), R, ra, ids_, rw_, stream_);
+    } else
+#endif
     if (gate->type == 30)
         bk::router_bf16(xn_, (const uint16_t*) gate->ptr, F(l, "exp_probs_b.bias"), R, ra, rlog_, ids_, rw_, stream_);
     else
@@ -191,6 +227,19 @@ void Session::moe_head(int l, int R, bool prompt) {
     const DevTensor* wrd = T(l, "ffn_routed_down.weight");
     const DevTensor* wsg = T(l, "ffn_gate_shexp.weight");
     const DevTensor* wsu = T(l, "ffn_up_shexp.weight");
+    const DevTensor* wsdn = T(l, "ffn_down_shexp.weight");
+#if BASALT_CUDA_CC == 110
+    // The prompt's query buffer is dead. Pack the whole chunk there and reuse the same weight scratch for down.
+    if (fp4_head_skip && big_bufs_ && arows_ >= 1024 && E % 64 == 0 && L % 256 == 0 && wrd->q8_planes && wsg->q8_planes && wsu->q8_planes && wsdn->q8_planes &&
+        (size_t) 6 * E * L <= h_bytes_ && (size_t) rows_ * std::max(E, L) <= (size_t) 2 * arows_ * max_heads_ * kRowWidth) {
+        auto* x16 = reinterpret_cast<uint16_t*>(qcur_);
+        auto* w16 = reinterpret_cast<uint16_t*>(h_);
+        wa::gemm_planes(xn_, R, E, {plane(wrd, L, xlat_), plane(wsg, L, sg), plane(wsu, L, su)}, x16, w16, true, stream_);
+        wa::pack(su, x16, R * L, stream_, sg, true);
+        wa::gemm_packed(x16, R, L, {plane(wsdn, E, sh_)}, w16, true, stream_);
+        return;
+    }
+#endif
     if (prompt && q8_ok(wrd, E, L, R) && q8_ok(wsg, E, g_.n_ff_exp, R) && q8_ok(wsu, E, g_.n_ff_exp, R)) {
         namespace q8 = basalt::prefill::q8;
         uint16_t* sc_rd = q8_sc_get(wrd, E, L);
@@ -234,7 +283,6 @@ void Session::moe_head(int l, int R, bool prompt) {
         const ExpertLayer& el = m_.pack().experts[(size_t) l];
         mmq::quantize(xlat_, nullptr, xq_lat_, el.gu_type, L, L, R, stream_);
     }
-    const DevTensor* wsdn = T(l, "ffn_down_shexp.weight");
     if (prompt && q8_ok(wsdn, g_.n_ff_exp, E, R)) {
         namespace q8 = basalt::prefill::q8;
         uint16_t* sc_dn = q8_sc_get(wsdn, g_.n_ff_exp, E);

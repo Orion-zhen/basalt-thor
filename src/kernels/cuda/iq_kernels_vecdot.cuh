@@ -628,9 +628,14 @@ __device__ __forceinline__ float vec_dot_q3_K_q8_1(const void* __restrict__ vbq,
 // ignored), built from its bits: exact, and the same float as the CPU tier's nvfp4_scale.
 __device__ __forceinline__ float nvfp4_scale_dev(uint32_t x) {
     const uint32_t v = x & 0x7F;
+#if BASALT_CUDA_CC == 110
+    const __half2 scale = __nv_cvt_fp8x2_to_halfraw2(v == 0x7f ? 0 : v, __NV_E4M3);
+    return __low2float(scale) * 0.5f;
+#else
     const uint32_t e = v >> 3, m = v & 7;
     const float r = e == 0 ? (float) m * (1.0f / 1024.0f) : __uint_as_float(((e + 119) << 23) | (m << 20));
     return v == 0x7F ? 0.0f : r;   // v == 0 gives 0 above
+#endif
 }
 // NVFP4: one call per 16-value sub-block (iqs 0..3).  Sub-block s meets q8_1 block s/2, half s&1; its byte j holds
 // value j (low nibble) and value j + 8 (high nibble), so the low nibbles of a word meet activation word w and the

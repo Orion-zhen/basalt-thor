@@ -5,6 +5,9 @@
 
 #include "qsa_prompt_union_common.cuh"
 #include "basalt/kernels/pdl.hpp"
+#if BASALT_CUDA_CC == 110
+#include "qsa_prompt_union_sm110.cuh"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -56,7 +59,13 @@ __global__ void __launch_bounds__(512, 1)
     constexpr int NG = S::NG;
     constexpr int NG_H = NG / 2;   // key-block count per warp half (2 for Q8, 1 for FP16)
     extern __shared__ __align__(16) unsigned char smem_raw[];
+#if BASALT_CUDA_CC == 110
+    // The other union kernels declare smem_raw with 16-byte alignment. TC05 needs its own swizzle-aligned symbol.
+    extern __shared__ __align__(1024) unsigned char tc_raw[];
+    S& s = *reinterpret_cast<S*>(Q8 ? tc_raw : smem_raw);
+#else
     S& s = *reinterpret_cast<S*>(smem_raw);
+#endif
     const int group = (int) gridDim.x - 1 - (int) blockIdx.x, head = blockIdx.y;
     // split-D, launched after this grid, may start on the SMs these CTAs leave free: it reads only the tiles (written
     // by the union kernel, complete before this grid began) and writes only the other tiles' rows
@@ -85,7 +94,7 @@ __global__ void __launch_bounds__(512, 1)
         }
     };
 
-    // Queries into shared memory (all 512 threads), then into both warps' MMA B-fragments (qf[16][2]).
+    // All 512 threads stage the queries. The warp path then loads the MMA B-fragments into registers.
     for (int i = t; i < UQ * UHEADS * 32; i += 512) {
         const int u = i / (UHEADS * 32), h = (i / 32) % UHEADS, d = (i % 32) * 8;
         const int row = group * UQ + u;
@@ -102,9 +111,19 @@ __global__ void __launch_bounds__(512, 1)
                 v = make_uint4(pack_h2(x.x, x.y), pack_h2(x.z, x.w), pack_h2(y.x, y.y), pack_h2(y.z, y.w));
             }
         }
-        *reinterpret_cast<uint4*>(s.queries + (u * UHEADS + h) * 256 + swz(h, d)) = v;
+#if BASALT_CUDA_CC == 110
+        if constexpr (Q8) *reinterpret_cast<uint4*>(s.queries + S::offset(u * UHEADS + h, d)) = v;
+        else
+#endif
+            *reinterpret_cast<uint4*>(s.queries + (u * UHEADS + h) * 256 + swz(h, d)) = v;
     }
     __syncthreads();
+#if BASALT_CUDA_CC == 110
+    float acc[8][4], sum[2];
+    if constexpr (Q8) {
+        union_tc::attend(s, p, tile, head, n_kv_heads, page_size, acc, sum);
+    } else {
+#endif
     unsigned qf[16][2];
 #pragma unroll
     for (int k = 0; k < 16; ++k) {
@@ -222,10 +241,15 @@ __global__ void __launch_bounds__(512, 1)
         }
     };
 
+#if BASALT_CUDA_CC == 110
+    sum[0] = sum[1] = 0.0f;
+#else
     float acc[8][4];   // dims [half*128 .. half*128 + 127]
+    float sum[2] = {0.0f, 0.0f};
+#endif
 #pragma unroll
     for (int n = 0; n < 8; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
-    float mx[2] = {-INFINITY, -INFINITY}, smx[2] = {0.0f, 0.0f}, sum[2] = {0.0f, 0.0f};
+    float mx[2] = {-INFINITY, -INFINITY}, smx[2] = {0.0f, 0.0f};
     constexpr float scale = 1.4426950408889634f / 16.0f;   // log2(e) / sqrt(256)
 
     if (end > 0) {
@@ -364,6 +388,9 @@ __global__ void __launch_bounds__(512, 1)
         }
     }
     cp_wait0();
+#if BASALT_CUDA_CC == 110
+    }
+#endif
     float pmax = 0.0f;   // this lane's largest |stored value| (GATE: as FP16)
     if (live) {
         float inv[2];

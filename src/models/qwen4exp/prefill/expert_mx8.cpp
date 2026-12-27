@@ -1,6 +1,6 @@
 // The prompt path's MXFP8 experts (type 46 at N x FF, gate, up and down) on the FP8 block-scaled tensor cores
 // (prefill/moe_mxfp8.hpp), the weights read in place from the blobs: the tokens' activations as MXFP8 once per layer,
-// gate/up with the SwiGLU into FP32 H rows, H to MXFP8, down into Dm's FP32 rows. Every chunk size takes it: the
+// gate/up with SwiGLU into MXFP8 H (via FP32), down into Dm's FP32 rows. Every chunk size takes it: the
 // streamed walk's layers grouped on the GPU (mx8_flat, no host sync), the others in the host-planned groups of
 // Group::compute_mx8.
 #include "experts.hpp"
@@ -38,8 +38,15 @@ void mx8_products(const Mx8Ptrs& p, const mxfp8::BlobTable& t, const int32_t* bo
     gu.dst = p.hf;
     gu.ld_dst = FF;
     gu.swiglu = true;
-    mxfp8::run(gu, cs);
-    mxfp8::quantize_range(p.hf, FF, FF, p.ha, rows_total, bounds, bounds + n, max_rows, cs);
+#if BASALT_CUDA_CC == 110
+    if (!p.hf) {
+        mxfp8::run_swiglu_quantized(gu, p.ha, rows_total, cs);
+    } else
+#endif
+    {
+        mxfp8::run(gu, cs);
+        mxfp8::quantize_range(p.hf, FF, FF, p.ha, rows_total, bounds, bounds + n, max_rows, cs);
+    }
     mxfp8::Product dn;
     dn.blobs = p.blobs;
     dn.w_off = down_off;
@@ -64,8 +71,13 @@ bool Prefill::Run::Chunk::Experts::mx8_flat() {
         basalt::log::info("basalt", "prompt experts on the MXFP8 tensor cores (GPU-grouped)");
     }
     const int E = (int) m.g->n_expert;
-    const Mx8Ptrs p = mx8_ptrs(m.Xq, m.H, m.Hq, m.GU, m.T);
-    mxfp8::quantize_tokens(m.mixed32(T, m.cs), T, N, N, p.xa, m.cs);
+    // Thor can quantize SwiGLU in registers unless an adapter needs the FP32 rows.
+    const bool keep_h = BASALT_CUDA_CC != 110 || chunk.expert_steps;
+    const Mx8Ptrs p = mx8_ptrs(m.Xq, keep_h ? m.H : nullptr, m.Hq, m.GU, m.T);
+    if (BASALT_CUDA_CC == 110 && !m.mixed32_ok)
+        mxfp8::quantize_f16(m.mixed_h, T, N, N, p.xa, m.cs);
+    else
+        mxfp8::quantize_tokens(m.mixed32(T, m.cs), T, N, N, p.xa, m.cs);
     fused::group(m.ids, T * K, (int) K, E, p.grp, m.slot_dev, m.src_dev, m.cs);
     // moe_fused.hpp's tables: cnt[E], then off[E + 1] (each expert's first row, absolute)
     const int32_t* off_dev = reinterpret_cast<const int32_t*>(p.grp) + E;

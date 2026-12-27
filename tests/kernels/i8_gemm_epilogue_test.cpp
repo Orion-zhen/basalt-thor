@@ -300,6 +300,9 @@ int cpu_parity_all() {
         Want want;
         int64_t pad = 0, base = 0;
     };
+    // With 20 SMs, use fewer tiles to exercise the same partial waves and K splits.
+    constexpr int split_t = BASALT_CUDA_CC == 110 ? 512 : 1000;
+    constexpr int route_rows = BASALT_CUDA_CC == 110 ? 512 : 2048;
     // T 40000 leaves the last token tile half full; a 128-row segment fills half a 128 x 256 tile's rows
     std::vector<Case> cases = {
         {"many tiles a CTA, one stage", 40000, 128, {256}, false, {"persistent"}},
@@ -316,17 +319,17 @@ int cpu_parity_all() {
         {"a row stride of 16-byte FP32 runs", 1000, 512, {256, 128}, false, {nullptr, 2, 0}, 4},
         {"a first row 8 bytes off 16", 1000, 512, {256, 128}, false, {nullptr, 0, 0}, 0, 8},
         {"a first row 8 bytes off 16, many tiles", 40000, 512, {512, 128}, false, {"persistent", 0, 0}, 0, 8},
-        {"a row stride of 8-byte runs, K split", 1000, 512, {256, 128}, true, {"split"}, 2},
-        {"a row stride of 16-byte FP32 runs, K split", 1000, 512, {256, 128}, true, {"split"}, 4},
-        {"a first row 8 bytes off 16, K split", 1000, 512, {256, 128}, true, {"split"}, 0, 8},
+        {"a row stride of 8-byte runs, K split", split_t, 512, {256, 128}, true, {"split"}, 2},
+        {"a row stride of 16-byte FP32 runs, K split", split_t, 512, {256, 128}, true, {"split"}, 4},
+        {"a first row 8 bytes off 16, K split", split_t, 512, {256, 128}, true, {"split"}, 0, 8},
     };
     const struct {
         const char* route;
         int64_t K, rows;
         bool ws;
         int64_t lo, hi, step;
-    } found[] = {{"mid", 4096, 2048, false, 129, 4096, 1}, {"split", 4096, 2048, true, 129, 4096, 1},
-                 {"stream-K", 2048, 2048, true, 129, 40000, 1}};
+    } found[] = {{"mid", 4096, route_rows, false, 129, 4096, 1}, {"split", 4096, route_rows, true, 129, 4096, 1},
+                 {"stream-K", 2048, route_rows, true, 129, 40000, 1}};
     for (const auto& f : found) {
         const int64_t t = find_route(f.route, f.lo, f.hi, f.step, f.K, f.rows, f.ws ? ws_bytes : 0);
         if (t == 0) {

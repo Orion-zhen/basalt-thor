@@ -172,6 +172,28 @@ __device__ __forceinline__ void samp_bitonic_sort(uint32_t* data, int n_pad) {
 __device__ __forceinline__ void samp_sort_indices(SampShared& sm, uint32_t* in, uint32_t* tmp, uint32_t take,
                                                   uint32_t max_n, int32_t* __restrict__ out) {
     const int tid = (int) threadIdx.x;
+#if BASALT_CUDA_CC == 110
+    // The histogram holds one bit per index up to 64K. Each thread emits its 128-index range in order.
+    if (max_n <= 32 * kTopHistBins) {
+        samp_clear_hist(sm, kTopHistBins);
+        for (uint32_t i = tid; i < take; i += kSampThreads) atomicOr(sm.hist + (in[i] >> 5), 1u << (in[i] & 31));
+        __syncthreads();
+        uint32_t bits[4];
+        int count = 0, total;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            bits[j] = sm.hist[4 * tid + j];
+            count += __popc(bits[j]);
+        }
+        int pos = samp_block_excl_scan(sm.wsum, count, total);
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            for (unsigned m = bits[j]; m; m &= m - 1) tmp[pos++] = 32 * (4 * tid + j) + __ffs(m) - 1;
+        __syncthreads();
+        for (uint32_t i = tid; i < take; i += kSampThreads) out[i] = (int32_t) tmp[i];
+        return;
+    }
+#endif
     int shift = 0;
     const uint32_t hi_idx = max_n > 0u ? max_n - 1u : 0u;
     while ((hi_idx >> shift) >= (uint32_t) kTopHistBins) ++shift;
@@ -390,7 +412,11 @@ __device__ void top_select_f32_sampled(SampShared& sm, const float* __restrict__
     // Pass 1: ONE streaming pass over s[0..n) with U=2 float4 loads and float fast-rejection.
     uint32_t eq_cap_hit = 0u;
     auto classify = [&](float x, uint32_t bit, uint32_t& gt_m, uint32_t& eq_m) {
-        if (x >= thr_f) {
+        if constexpr (BASALT_CUDA_CC == 110) {
+            const uint32_t k = order_key(x);
+            if (k > thr_key) gt_m |= bit;
+            if (k == thr_key) eq_m |= bit;
+        } else if (x >= thr_f) {
             if ((x > thr_f) || (thr_neg_zero && x == 0.f && !signbit(x))) gt_m |= bit;
             else if (x == thr_f && (!thr_zero || (signbit(x) != 0) == thr_neg_zero)) eq_m |= bit;
         }
@@ -593,7 +619,7 @@ __device__ void top_select_f32_sampled(SampShared& sm, const float* __restrict__
         }
     }
 
-    // Compact exact `take` unique indices, then sort ascending via 11-bit MSB bucket sort (safe bitonic fallback).
+    // Compact exactly `take` unique indices, then sort ascending.
     __syncthreads();   // with n_gt == take no barrier came since the count was read: a warp still reading it must not see the clear
     if (tid == 0) sm.n_gt = 0u;
     __syncthreads();

@@ -6,7 +6,7 @@
 //     products is exact in double, so the bound is the GPU's FP32 accumulation, its two scale products and the tile
 //     epilogue's BF16 staging;
 //   - the zero token's outputs are +0;
-//   - a token's outputs are the same bits at every call length (the token tiers Thin, Mid and Narrow, a partial tile);
+//   - a token's outputs have the same bits at every call length and at a different tile offset;
 //   - nothing past the last token is written;
 //   - the longest call repeated beside copy traffic on another stream (host-to-device and device-to-device) keeps its
 //     quiet bits, through the public entry and through a 64 x 128 schedule that runs two CTAs a SM: a stage refilled
@@ -14,7 +14,7 @@
 // `hash` lines give an FNV-1a hash of each call's output for comparing builds.
 // --stress N: that repeat count (default 100; 0 only with --bench, which skips the repeat).  --bench: the call timed at
 // 200, 300, 1024, 4096 and 16743 tokens, us a call.  --tiers (with --bench): at each of those lengths, tile schedules
-// timed through the same launcher, each checked bitwise against the public entry.  Exit 77 without a GPU.
+// timed through the same launcher, each checked bitwise against the warp MMA reference. Exit 77 without a GPU.
 #include "basalt/kernels/fp8_gemm.hpp"
 #include "basalt/kernels/fp8_tma/fp8_gemm.cuh"
 
@@ -178,7 +178,7 @@ template <typename F> double time_us(F f, cudaEvent_t a, cudaEvent_t b) {
 struct Bench {
     ft::Fp8A8Operands p;
     float* y;
-    const std::vector<float>& ref;   // the public entry's outputs at the longest call: a T-token call's are its leading ones
+    const std::vector<float>& ref;   // the warp MMA tiers share the same K order and rounding
     cudaEvent_t a, b;
     template <class S> void run(const char* name) {
         constexpr auto kernel = ft::fp8_a8_tma_mma_kernel<S, false, F32Out, ft::LinearIdentityEpilogue, false, ft::Fp8IdentityRows>;
@@ -201,7 +201,7 @@ struct Bench {
         std::vector<float> got((size_t) T * ROWS);
         ck(cudaMemcpy(got.data(), y, got.size() * 4, cudaMemcpyDeviceToHost), "download");
         const bool same = std::memcmp(got.data(), ref.data(), got.size() * 4) == 0;
-        if (!same) FAIL("tier T %d %s: output differs from the public entry's", T, name);
+        if (!same) FAIL("tier T %d %s: output differs from the warp MMA reference", T, name);
         const double us = time_us(launch, a, b);
         std::printf("tier T %5d %-26s regs %3d local %3zu B, smem %6d B, %3d threads, %d a SM, %4d CTAs: %7.1f us, %s\n", T,
                     name, at.numRegs, (size_t) at.localSizeBytes, bytes, S::kThreads, per_sm, ctas, us,
@@ -284,9 +284,19 @@ int main(int argc, char** argv) {
         return out;
     };
 
-    // the long call first: every shorter call's tokens are its leading tokens
     const std::vector<float> full = run(TMAX);
-    const std::vector<int> lens = {1, 20, 33, 200, 300, 4096, TMAX};
+#if BASALT_CUDA_CC == 110
+    // tcgen05 and warp MMA differ in partial-sum rounding. Check both against the same CPU product,
+    // then require bitwise stability within each family, including under concurrent copy traffic.
+    bk::fp8_a8_gemm_bf16(g, reinterpret_cast<uint16_t*>(dy), nullptr);
+    std::vector<uint16_t> bits((size_t) TMAX * ROWS);
+    ck(cudaMemcpy(bits.data(), dy, bits.size() * 2, cudaMemcpyDeviceToHost), "warp MMA reference");
+    std::vector<float> warp(bits.size());
+    std::transform(bits.begin(), bits.end(), warp.begin(), bf16f);
+#else
+    const auto& warp = full;
+#endif
+    const std::vector<int> lens = {1, 20, 33, 127, 128, 129, 200, 300, 896, 4096, TMAX};
     double worst = 0.0;
     for (const int T : lens) {
         const std::vector<float> out = T == TMAX ? full : run(T);
@@ -298,6 +308,9 @@ int main(int argc, char** argv) {
             for (int t = T - 200; t < T; ++t) tokens.push_back(t);
         }
         if (!tokens.empty()) check_ref(in, out, tokens, T, worst);
+#if BASALT_CUDA_CC == 110
+        if (T == TMAX) check_ref(in, warp, tokens, T, worst);
+#endif
         for (int r = 0; r < ROWS && T > ZERO_TOKEN; ++r) {
             const float v = out[(size_t) ZERO_TOKEN * ROWS + r];
             if (v != 0.0f || std::signbit(v)) FAIL("T %d: the zero token's row %d is %.9g", T, r, (double) v);
@@ -306,6 +319,15 @@ int main(int argc, char** argv) {
             FAIL("T %d: the leading tokens' outputs differ from the %d-token call's", T, TMAX);
         std::printf("hash T %5d k %d rows %d: %016llx\n", T, K, ROWS, (unsigned long long) fnv(out.data(), (size_t) T * ROWS * 4));
     }
+    // Start four tokens before a tile boundary and end on a one-token tail.
+    constexpr int skip = 124, count = 129;
+    g.x = dx + (size_t) skip * K;
+    g.x_scales = dxs + skip;
+    const auto slice = run(count);
+    if (std::memcmp(slice.data(), full.data() + skip * ROWS, count * ROWS * sizeof(float)))
+        FAIL("a slice starting at token %d differs from the full product", skip);
+    g.x = dx;
+    g.x_scales = dxs;
     std::printf("ok: CPU product, worst error %.3f of the bound; zero token; same bits at every call length; nothing past "
                 "the last token\n", worst);
 
@@ -324,7 +346,7 @@ int main(int argc, char** argv) {
         std::vector<float> out(n);
         g.tokens = TMAX;
         const ft::Fp8A8Operands p{dx, dxs, dw, reinterpret_cast<const __nv_bfloat16*>(dws), ROWS, K, TMAX};
-        const auto repeat = [&](const char* name, auto call) {
+        const auto repeat = [&](const char* name, const std::vector<float>& quiet, auto call) {
             int differ = 0;
             size_t first = n;
             for (int i = 0; i < stress; ++i) {
@@ -337,10 +359,10 @@ int main(int argc, char** argv) {
                 ck(cudaStreamSynchronize(s1), "gemm beside copies");
                 ck(cudaMemcpy(out.data(), dy, n * 4, cudaMemcpyDeviceToHost), "download");
                 ck(cudaStreamSynchronize(s2), "copies");
-                if (std::memcmp(out.data(), full.data(), n * 4) == 0) continue;
+                if (std::memcmp(out.data(), quiet.data(), n * 4) == 0) continue;
                 ++differ;
                 for (size_t j = 0; j < n && first == n; ++j)
-                    if (std::memcmp(&out[j], &full[j], 4) != 0) first = j;
+                    if (std::memcmp(&out[j], &quiet[j], 4) != 0) first = j;
             }
             if (differ)
                 FAIL("%s: %d of %d calls (%d tokens) beside copy traffic differ from the quiet call, first at token %zu row %zu",
@@ -349,8 +371,8 @@ int main(int argc, char** argv) {
                 std::printf("ok: %s, %d calls (%d tokens) beside copy traffic, every one the quiet call's bits\n", name,
                             stress, TMAX);
         };
-        repeat("fp8_a8_gemm_f32", [&] { bk::fp8_a8_gemm_f32(g, dy, s1); });
-        repeat("64x128 2x4 two CTAs a SM", [&] {
+        repeat("fp8_a8_gemm_f32", full, [&] { bk::fp8_a8_gemm_f32(g, dy, s1); });
+        repeat("64x128 2x4 two CTAs a SM", warp, [&] {
             ft::launch_fp8_a8_tma_mma<ft::Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 2>>(p, F32Out{dy, ROWS},
                                                                                        ft::LinearIdentityEpilogue{}, s1);
         });
@@ -371,7 +393,7 @@ int main(int argc, char** argv) {
             std::printf("bench fp8_a8_gemm_f32 T %d k %d rows %d: %.1f us a call (%.0f TFLOP/s)\n", T, K, ROWS, us,
                         2.0 * T * K * ROWS / us * 1e-6);
             if (!tiers) continue;
-            Bench bt{{dx, dxs, dw, reinterpret_cast<const __nv_bfloat16*>(dws), ROWS, K, T}, dy, full, a, b};
+            Bench bt{{dx, dxs, dw, reinterpret_cast<const __nv_bfloat16*>(dws), ROWS, K, T}, dy, warp, a, b};
             using ft::Fp8A8TmaMmaSchedule;
             using R = ft::Fp8MmaRaster;
             bt.run<Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 3, 1>>("Mid 64x128 k128 2x4 x3");

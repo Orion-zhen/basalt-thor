@@ -4,6 +4,9 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#if BASALT_CUDA_CC == 110
+#include "basalt/prefill/w8a16_gemm.hpp"
+#endif
 #include "basalt/log.hpp"
 #include <string>
 
@@ -11,6 +14,7 @@ namespace basalt::prefill {
 using namespace detail;
 
 namespace detail {
+
 // The hc up product and the mix: one kernel from kUpMixMinT tokens up (the gate rows never reach memory), else the
 // product into `gated` and gr_mix_r.  The same bits either way.
 template <class RT>
@@ -53,18 +57,25 @@ bool dense_proj(Gemm& gm, bool native, const core::LayerView& v, const uint16_t*
         gm.i8_multi(X, 1, T, K, o, n, epi);
         return true;
     }
-    // native GGUF blocks: Q8_0 on the int8 tensor cores (the FP16 rows rounded per 32 values), Q6_K dequantized to FP16
-    // once, against the FP16 rows
     if (X == nullptr) {
         err = "prefill: " + v.name(outs.begin()->suffix) + ": a native product needs its FP16 rows";
         return false;
     }
     bool all_q8 = true;
     for (const DenseOut& p : outs) all_q8 = all_q8 && p.w->native_type == 8;
-    if (all_q8) {   // X rounded once for every output
+    if (all_q8) {
         Gemm::Q8Out q[5];
         int nq = 0;
         for (const DenseOut& p : outs) q[nq++] = {p.w->native_data, p.w->ne1, p.Y, p.ldy};
+#if BASALT_CUDA_CC == 110
+        // GDN qkv + gate is the largest group expanded together in A3B's MoE pack.
+        namespace q4 = basalt::models::qwen4exp;
+        static_assert((q4::kA3b.conv() + q4::kA3b.value()) * q4::kA3b.embd <= GEMM_SCRATCH);
+        if (q4::shape_index() == q4::kA3bShape && NE && epi == prefill::i8::Epilogue::StoreBF16) {
+            w8a16::gemm_segmented(X, (int) T, (int) K, q, nq, gm.scratch(), gm.stream());
+            return true;
+        }
+#endif
         const prefill::q8::Epilogue qe = epi == prefill::i8::Epilogue::StoreBF16 ? prefill::q8::Epilogue::StoreBF16
                                          : epi == prefill::i8::Epilogue::Add     ? prefill::q8::Epilogue::Add
                                                                                  : prefill::q8::Epilogue::Store;

@@ -6,6 +6,7 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/dflash2_tap.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
@@ -132,7 +133,26 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                 err = "prefill: " + r_su + " is not a resident BF16 tensor of the hc shape";
                 return false;
             }
-            const int64_t step = hc_read_step(T, hc_slice_tokens(D, LR, rbf), rbf, r_write && r_cb.Dm != nullptr, LR, g.n_expert);
+            int64_t step = hc_read_step(T, hc_slice_tokens(D, LR, rbf), rbf, r_write && r_cb.Dm != nullptr, LR, g.n_expert);
+#if BASALT_CUDA_CC == 110
+            // All slices of this half share both HC8 matrices. The BF16 products leave the GEMM scratch intact.
+            core::WeightRef down, up;
+            if (rbf && T > step) {
+                // Five rows of four HC down tiles fill Thor's 20 SMs in one wave on long A3B prompts.
+                if (LR == 256 && T >= 8192) step = 5 * 128;
+                auto expand = [&](const core::WeightRef*& w, core::WeightRef& image, uint16_t* dst) {
+                    basalt::kernels::Hc8View v;
+                    if (basalt::kernels::hc8_view(w->data, v) && v.owned) {
+                        basalt::kernels::hc8_dequant_bf16(v, 0, v.rows, dst, m.cs);
+                        image = *w;
+                        image.data = dst;
+                        w = &image;
+                    }
+                };
+                expand(r_wd, down, m.gemm.scratch());
+                expand(r_wu, up, m.gemm.scratch() + D * LR);
+            }
+#endif
             uint8_t* const plane = (uint8_t*) m.gemm.i8_plane();
             for (int64_t r = 0; r < T; r += step) {
                 int64_t nr = std::min<int64_t>(step, T - r);

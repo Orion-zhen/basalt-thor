@@ -1,11 +1,15 @@
 // src/prefill/q8_gemm.cu - see include/basalt/prefill/q8_gemm.hpp.
 // Blackwell TMA + int8 tensor-core GEMM for block-32 Q8_0 matrices in planes:
 // - Large shapes (from 1024 tokens and K 512, 128x128 tiles that fill the SMs' rounds): a persistent CTA an SM over
-//   128x128 tiles, a producer warp and 8 or 16 consumer warps through a 5-stage TMA + mbarrier ring of 64 K values a stage
+//   128x128 tiles, a producer warp and consumers through a TMA + mbarrier ring of 64 K values a stage
 //   (persist_stage).
 // - Smaller / narrower shapes: 2-CTA/SM warp-specialized 64x64 TMA kernel (35 KiB SMEM, ldmatrix.x4 A & B, 0 spills).
 // - Quantizer: vectorized 128-element warp quantizer (4 blocks of 32 floats per warp via float4/char4).
 #include "basalt/prefill/q8_gemm.hpp"
+#include "basalt/kernels/gemm_tiles.cuh"
+#if BASALT_CUDA_CC == 110
+#include "basalt/kernels/tcgen05.cuh"
+#endif
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -58,6 +62,9 @@ struct Args {
     Seg seg[MAX_SEG];
     const float* a_scale;
     int nseg, ntok, tok_tiles, total_tiles, k_tiles, k_blocks, a_sc_ld, epi;
+#if BASALT_CUDA_CC == 110
+    int group;
+#endif
     int zero;   // 0, unknown to the compiler: the persistent kernel's issue order (persist_stage)
 };
 
@@ -281,25 +288,29 @@ void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
     store_tile(p, seg, acc, tok0, row0, t_off, r_off);
 }
 
-// The large shapes: a persistent CTA an SM, looping over 128 x 128 output tiles (the token tiles of eight row tiles at
-// a time). One producer warp streams 64-byte-swizzled TMA tiles of 64 K values (two Q8_0 blocks) of the activations and
+// The large shapes: a persistent CTA an SM, looping over groups of 128 x 128 output tiles.
+// One producer warp streams 64-byte-swizzled TMA tiles of 64 K values (two Q8_0 blocks) of the activations and
 // the weights through a PST-deep mbarrier ring and copies each stage's block scales beside them as fp32, laid out so a
-// consumer lane reads its tokens' and its rows' scales in 16-byte loads. With 16 consumers, two warps split each
-// 64 x 32 tile to keep more warps ready while scaling. A block's mma starts its int32 sums from
+// consumer lane reads its tokens' and its rows' scales. Thor has one MMA warp and 16 scaling warps (q8_gemm_tcgen05.cuh).
+// On SM12x the consumer warps do both: a block's mma starts its int32 sums from
 // kMmaBias (1.5 * 2^23), so a sum c lands in a float's mantissa and one FADD takes (float) c out exactly (|c| < 2^22: a
 // block is at most 32 x 128 x 128). Every output still takes acc = fmaf((float) c, da * db, acc) block by block in K
 // order from 0, as the 64 x 64 kernel does: the same bits wherever the tile lies. The scaling is several FP32
 // instructions an mma, so a row of mmas waits for the scaling three rows back (Args::zero): the tensor pipe runs while
 // the warp scales the rows before.
-constexpr int PBK = 64, PST = 5, PBT = 128, PBR = 128;
-constexpr int PWT = 2, PWR = BASALT_CUDA_CC == 110 ? 8 : 4;
-constexpr int P_THREADS = PWT * PWR * 32 + 32;   // consumer warps and the producer warp
+constexpr bool kThor = BASALT_CUDA_CC == 110;
+constexpr int PBK = 64, PST = kThor ? 4 : 5, PBT = 128, PBR = 128;
+constexpr int PWT = 2, PWR = 4, P_CONSUMERS = kThor ? 16 : PWT * PWR;
+constexpr int P_THREADS = (P_CONSUMERS + (kThor ? 2 : 1)) * 32;
 constexpr int P_ACT = PBT * PBK, P_WGT = PBR * PBK;
 constexpr int P_STAGE = P_ACT + P_WGT + 2 * (PBT + PBR) * (int) sizeof(float);   // codes, then two blocks' scales
 constexpr int P_SMEM = PST * P_STAGE + 2 * PST * 8;
 static_assert(P_STAGE % 1024 == 0, "every stage's TMA tiles start on the swizzle's period");
-static_assert(P_SMEM <= 99 * 1024, "the ring fits one SM's shared memory");
+static_assert(P_SMEM <= (kThor ? 224 : 99) * 1024, "the ring fits one SM's shared memory");
 
+#if BASALT_CUDA_CC == 110
+#include "q8_gemm_tcgen05.cuh"
+#else
 constexpr int kMmaBias = 0x4B400000;   // 1.5 * 2^23 as a float's bits
 
 __device__ __forceinline__ unsigned sreg_tid() {
@@ -319,14 +330,20 @@ __device__ __forceinline__ void mma_s8_m(int (&c)[4], const unsigned (&a)[4], un
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(kMmaBias));
 }
 __device__ __forceinline__ float block_sum(int c) { return __int_as_float(c) - __int_as_float(kMmaBias); }
+#endif
 
 // CTA `cta` of `ncta` over the tiles cta, cta + ncta, ...; P_THREADS threads, `raw` the CTA's P_SMEM bytes of shared
 // memory
 __device__ __forceinline__ void persist_stage(const Args& p, int cta, int ncta, unsigned char* raw) {
     const int tid = (int) threadIdx.x;
+#if BASALT_CUDA_CC == 110
+    __shared__ Q8Pipe pipe;
+    pipe.init();
+#else
     constexpr int WTOK = PBT / PWT, WROW = PBR / PWR, MT = WTOK / 16, MR = WROW / 8;
     constexpr int NJ = WTOK / 32, NJJ = WROW / 16;   // a lane's float4s of token scales, of row scales, a block
     static_assert(MT % 2 == 0 && MR % 2 == 0);
+#endif
 
     unsigned long long* full = reinterpret_cast<unsigned long long*>(raw + PST * P_STAGE);
     unsigned long long* empty = full + PST;
@@ -334,7 +351,7 @@ __device__ __forceinline__ void persist_stage(const Args& p, int cta, int ncta, 
     if (tid == 0) {
         for (int s = 0; s < PST; ++s) {
             mb_init(full + s, 1 + 32);   // the producer's expect_tx, then every producer lane once its scales are in
-            mb_init(empty + s, PWT * PWR);
+            mb_init(empty + s, kThor ? P_CONSUMERS * 32 : P_CONSUMERS);
         }
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
@@ -344,12 +361,15 @@ __device__ __forceinline__ void persist_stage(const Args& p, int cta, int ncta, 
     struct Tile {
         int si, row0, tok0;
     };
-    // tile b: groups of eight row tiles, row tiles fastest inside a group, then its token tiles
+    // Row tiles run fastest so the SMs share a token tile.
     const auto tile_of = [&](int b) {
-        constexpr int G = 8;
-        const int gsz = G * p.tok_tiles, grp = b / gsz, rem = b - grp * gsz;
-        const int rg = (grp + 1) * G <= p.total_tiles ? G : (p.total_tiles - grp * G);
-        const int rt = grp * G + rem % rg, tt = rem / rg;
+#if BASALT_CUDA_CC == 110
+        const int group = p.group;
+#else
+        constexpr int group = 8;
+#endif
+        const int2 pos = kernels::grouped_tile(b, p.total_tiles, p.tok_tiles, group);
+        const int rt = pos.x, tt = pos.y;
         int si = 0;
         for (int i = 1; i < p.nseg; ++i) if (rt >= p.seg[i].tile0) si = i;
         return Tile{si, (rt - p.seg[si].tile0) * PBR, tt * PBT};
@@ -385,7 +405,7 @@ __device__ __forceinline__ void persist_stage(const Args& p, int cta, int ncta, 
                 tma2d(stage, &p.tm[0], s * PBK, t.tok0, full + st);
                 tma2d(stage + P_ACT, &p.tm[1 + t.si], s * PBK, t.row0, full + st);
             }
-            // token tk of block kb at float ((((kb * PWT + tk / WTOK) * NJ + tk % WTOK / 32) * 8 + tk % 8) * 4 +
+            // SM12x: token tk of block kb at float ((((kb * PWT + tk / WTOK) * NJ + tk % WTOK / 32) * 8 + tk % 8) * 4 +
             // tk / 8 % 4): a consumer lane's tokens (g + 16 mt + 8 h) of a block are NJ float4s. Row r at float
             // ((((kb * PWR + r / WROW) * NJJ + r % WROW / 16) * 4 + r / 2 % 4) * 4 + r % 2 + 2 * (r / 8 % 2)): its rows
             // NJJ float4s.
@@ -394,6 +414,12 @@ __device__ __forceinline__ void persist_stage(const Args& p, int cta, int ncta, 
             const int t4 = 4 * lane;
 #pragma unroll
             for (int kb = 0; kb < 2; ++kb) {
+#if BASALT_CUDA_CC == 110
+                *reinterpret_cast<float4*>(sa + kb * PBT + t4) = ra[kb];
+                float* w = swr + kb * PBR + t4;
+                *reinterpret_cast<float2*>(w) = __half22float2(*reinterpret_cast<const __half2*>(&rw[kb].x));
+                *reinterpret_cast<float2*>(w + 2) = __half22float2(*reinterpret_cast<const __half2*>(&rw[kb].y));
+#else
                 const int ab =
                     ((((kb * PWT + t4 / WTOK) * NJ + (t4 % WTOK) / 32) * 8 + (t4 & 7)) << 2) + ((t4 >> 3) & 3);
                 sa[ab] = ra[kb].x;
@@ -404,6 +430,7 @@ __device__ __forceinline__ void persist_stage(const Args& p, int cta, int ncta, 
                                ((t4 >> 3) & 1) * 2;
                 *reinterpret_cast<float2*>(swr + wb) = __half22float2(*reinterpret_cast<const __half2*>(&rw[kb].x));
                 *reinterpret_cast<float2*>(swr + wb + 4) = __half22float2(*reinterpret_cast<const __half2*>(&rw[kb].y));
+#endif
             }
             mb_arrive(full + st);
             if (++s == ks) {
@@ -413,6 +440,31 @@ __device__ __forceinline__ void persist_stage(const Args& p, int cta, int ncta, 
             }
             if (b < tiles) fetch(t, s);
         }
+#if BASALT_CUDA_CC == 110
+    } else if (tid < 64) {
+        if (tid == 32) {
+            unsigned n = 0;
+            for (int b = cta; b < tiles; b += ncta)
+                for (int k = 0; k < ks; ++k) pipe.issue(raw, full, n++);
+        }
+    } else {
+        // Four warps read the four TMEM partitions. Each partition has two 16-row halves.
+        const int id = tid - 64;
+        const int row = (tid & 96) + ((id >> 7) & 1) * 16 + ((tid >> 2) & 7);
+        const int col = (id >> 8) * 64 + (tid & 3) * 2;
+        const unsigned base = pipe.tile.base + ((row & 112) << 16) + (col & 64);
+        unsigned n = 0;
+        for (int b = cta; b < tiles; b += ncta) {
+            float acc[1][8][4] = {};
+#pragma unroll 2
+            for (int k = 0; k < ks; ++k) pipe.scale(raw, empty, n++, base, row, col, acc[0]);
+            const Tile t = tile_of(b);
+            store_tile(p, p.seg[t.si], acc, t.tok0, t.row0, row, col);
+        }
+    }
+    __syncthreads();
+    if (tid < 32) tc::release<512>(pipe.tile);
+#else
         return;
     }
 
@@ -488,6 +540,7 @@ __device__ __forceinline__ void persist_stage(const Args& p, int cta, int ncta, 
         store_tile(p, p.seg[t.si], acc, t.tok0, t.row0, (ew / PWR) * WTOK + ((el & 31) >> 2),
                    (ew % PWR) * WROW + 2 * (el & 3));
     }
+#endif
 }
 
 __global__ __launch_bounds__(P_THREADS, 1)
@@ -581,16 +634,21 @@ __global__ void quantize_q8_planes_h_kernel(const uint16_t* __restrict__ x, bool
     store_act_scale<32>(scales + k * sc_ld, r, rows, sc_ld, d);
 }
 
-// one Q8_0 block a warp: lane l moves code l; lane 0 the scale, into the transposed plane (row r's block k at
-// k * sc_ld + r)
+// Thor moves eight Q8_0 blocks per warp. The 34-byte source blocks are only halfword-aligned.
+constexpr int kCopyLanes = kThor ? 4 : 32;
 __global__ void from_q8_0_kernel(const uint8_t* __restrict__ blocks, int64_t row0, int64_t rows, int64_t nb,
                                  int64_t sc_ld, int8_t* __restrict__ codes, uint16_t* __restrict__ scales_t) {
-    const int64_t b = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int64_t b = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) / kCopyLanes;
     if (b >= rows * nb) return;
-    const int lane = (int) (threadIdx.x & 31);
+    const int lane = threadIdx.x % kCopyLanes;
     const int64_t r = b / nb, k = b - r * nb;
     const uint8_t* bp = blocks + ((row0 + r) * nb + k) * 34;
-    codes[(r * nb + k) * 32 + lane] = (int8_t) bp[2 + lane];
+    if constexpr (kThor) {
+        const auto* q = reinterpret_cast<const uint16_t*>(bp + 2) + lane * 4;
+        reinterpret_cast<ushort4*>(codes)[b * 4 + lane] = make_ushort4(q[0], q[1], q[2], q[3]);
+    } else {
+        codes[(r * nb + k) * 32 + lane] = (int8_t) bp[2 + lane];
+    }
     if (lane == 0) scales_t[k * sc_ld + r] = (uint16_t) bp[0] | ((uint16_t) bp[1] << 8);
 }
 
@@ -737,7 +795,8 @@ void from_q8_0(const void* blocks, int64_t row0, int64_t rows, int64_t cols, int
     }
     const int64_t nb = cols >> 5, sc_ld = scale_plane_ld(rows);
     const int64_t nblocks = rows * nb;
-    from_q8_0_kernel<<<(unsigned) ((nblocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(
+    constexpr int per_cta = 256 / kCopyLanes;
+    from_q8_0_kernel<<<(unsigned) ((nblocks + per_cta - 1) / per_cta), 256, 0, (cudaStream_t) stream>>>(
         static_cast<const uint8_t*>(blocks), row0, rows, nb, sc_ld, codes, scales_t);
     if (sc_ld > rows) {
         const int64_t n = nb * (sc_ld - rows);
@@ -806,6 +865,13 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     p.zero = 0;
     const unsigned grid = (unsigned) (p.tok_tiles * p.total_tiles);
     if (use_128) {
+#if BASALT_CUDA_CC == 110
+        int l2;
+        cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
+        // Prefer 32 row tiles when their codes fit in half of L2, otherwise use the narrower raster.
+        const int fit = kernels::tiles_per_group(32, PBR * w_cols, l2 / 2);
+        p.group = fit == 32 ? 32 : std::min(fit, 8);
+#endif
         gemm_persist_kernel<<<std::min<unsigned>(grid, (unsigned) sms), P_THREADS, P_SMEM, (cudaStream_t) stream>>>(p);
     } else {
         gemm_64x64_ws_kernel<<<grid, 160, smem_bytes<64, 64>(), (cudaStream_t) stream>>>(p);

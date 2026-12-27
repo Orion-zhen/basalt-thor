@@ -36,6 +36,9 @@
 
 
 namespace basalt::prefill {
+#if BASALT_CUDA_CC == 110
+void hc_down_sm110(const uint16_t*, const uint16_t*, float*, int, int64_t, cudaStream_t);
+#endif
 namespace {
 
 void ck(cublasStatus_t s, const char* what) {
@@ -545,6 +548,12 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                    float beta, const char* what) {
     if ((type == CUDA_R_16BF || type == CUDA_R_16F) && thin_fits(X, W, N, K, beta)) {
+#if BASALT_CUDA_CC == 110
+        if (type == CUDA_R_16BF && N == 256 && K == 8192 && beta == 0 && ldy % 4 == 0 && (uintptr_t) Y % 16 == 0) {
+            hc_down_sm110(X, W, Y, (int) T, ldy, (cudaStream_t) stream_);
+            return;
+        }
+#endif
         thin(type == CUDA_R_16F, X, W, Y, T, N, K, ldy, beta, (cudaStream_t) stream_);
         return;
     }

@@ -59,6 +59,14 @@ void from_q8_0(const void* blocks, int64_t row0, int64_t rows, int64_t cols, int
 /// rows (`ld_dst` in BF16 elements) behind the float pointer.
 enum class Epilogue { Store, Add, StoreBF16 };
 
+/// Native Q8_0 blocks [N][K / 32] and one projection's output rows. ldy is in output elements (0 means N).
+struct Projection {
+    const void* W_blocks;
+    int64_t N;
+    void* Y;
+    int64_t ldy;
+};
+
 /// One weight matrix of a segmented product: int8 codes `w` [rows][w_cols] and coalesced fp16 scales `w_scales_t`
 /// [w_cols / 32][scale_plane_ld(rows)] built by `transpose_scales`.
 struct Segment {

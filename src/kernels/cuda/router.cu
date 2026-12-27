@@ -22,6 +22,9 @@
 // SOFTWARE.
 #include "basalt/kernels/router.hpp"
 
+#if BASALT_CUDA_CC == 110
+#include "basalt/kernels/fp8_tma/common.cuh"
+#endif
 #include "basalt/kernels/pdl.hpp"
 #include "router_warp_sum.cuh"
 #include "sm_count_cache.hpp"
@@ -314,6 +317,95 @@ router_logits_xreg_kernel(const float* __restrict__ x, const W* __restrict__ gat
     router_logits_xreg_stage<W, NV, MT>(x, gate, n_embd, n_expert, n_tokens, e_per_block, (int) blockIdx.x,
                                         (int) blockIdx.y, logits, red);
 }
+
+#if BASALT_CUDA_CC == 110
+// Share three BF16 terms per activation across 128 experts. For each K16, multiply the smallest
+// residual first. Add K32 partials in FP32 to limit truncation in the MMA accumulator.
+__global__ void __launch_bounds__(256, 2)
+router_logits_mma_kernel(const float* __restrict__ x, const uint16_t* __restrict__ gate, int tokens,
+                         float* __restrict__ logits) {
+    using namespace fp8_tma;
+    constexpr int K = 3072, N = 512, gate_row = 3 * 64;
+    __shared__ __align__(16) uint16_t tile[2][gate_row + 128][32];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int m = blockIdx.x * 64, n = blockIdx.y * 128;
+    const int wm = (warp / 4) * 32, wn = (warp % 4) * 32;
+    auto ptr = [&](int s, int row, int col) { return &tile[s][row][col ^ ((row & 3) * 8)]; };
+    const int r = t / 4, c = (t % 4) * 8;
+    float4 xv[2];
+    auto fetch = [&](int s, int k) {
+#pragma unroll
+        for (int i = 0; i < 128; i += 64)
+            cp_async<16, Cache::cg>(ptr(s, gate_row + r + i, c), gate + (n + r + i) * K + k + c);
+        cp_commit();
+        const auto* src = reinterpret_cast<const float4*>(x + (size_t) min(m + r, tokens - 1) * K + k + c);
+        xv[0] = src[0];
+        xv[1] = src[1];
+    };
+    float sum[2][4][4] = {};
+    fetch(0, 0);
+#pragma unroll 1
+    for (int k = 0; k < K; k += 32) {
+        const int s = k / 32 % 2;
+        Bf16x8Pack parts[3];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 v = reinterpret_cast<const float2*>(xv)[i];
+#pragma unroll
+            for (int p = 2; p >= 0; --p) {
+                parts[p].pair[i] = __float22bfloat162_rn(v);
+                const float2 h = __bfloat1622float2(parts[p].pair[i]);
+                v = make_float2(v.x - h.x, v.y - h.y);
+            }
+        }
+#pragma unroll
+        for (int p = 0; p < 3; ++p) store_vec(ptr(s, p * 64 + r, c), parts[p]);
+        cp_wait<0>();
+        __syncthreads();
+        if (k + 32 < K) fetch(s ^ 1, k + 32);
+
+        float part[2][4][4] = {};
+#pragma unroll
+        for (int j = 0; j < 32; j += 16) {
+            unsigned b[4][2];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                ldmatrix_x2(b[i][0], b[i][1], smem_addr(ptr(s, gate_row + wn + i * 8 + lane % 8, j + (lane & 8))));
+#pragma unroll
+            for (int p = 0; p < 3; ++p) {
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    unsigned a[4];
+                    const int row = p * 64 + wm + i * 16 + lane % 16;
+                    ldmatrix_x4(a[0], a[1], a[2], a[3], smem_addr(ptr(s, row, j + (lane / 16) * 8)));
+#pragma unroll
+                    for (int l = 0; l < 4; ++l) {
+                        float* v = part[i][l];
+                        mma_bf16(v[0], v[1], v[2], v[3], a[0], a[1], a[2], a[3], b[l][0], b[l][1]);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+#pragma unroll
+                for (int l = 0; l < 4; ++l) sum[i][j][l] += part[i][j][l];
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int row = m + wm + i * 8 + lane / 4;
+        if (row < tokens) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float* v = sum[i / 2][j] + (i % 2) * 2;
+                store_vec(logits + (size_t) row * N + n + wn + j * 8 + lane % 4 * 2, make_float2(v[0], v[1]));
+            }
+        }
+    }
+}
+#endif
 
 __device__ __forceinline__ float sqrt_softplus(float x) {
     const float sp = x > 20.f ? x : logf(1.f + expf(x));
@@ -925,6 +1017,13 @@ void router_logits_bf16_blocks(const float* x, const uint16_t* gate, int n_token
                                void* stream) {
     router_logits_impl(x, gate, n_tokens, a, logits, blocks, stream);
 }
+
+#if BASALT_CUDA_CC == 110
+void router_logits_3072_prefill(const float* x, const uint16_t* gate, int tokens, float* logits, void* stream) {
+    router_logits_mma_kernel<<<dim3((tokens + 63) / 64, 4), 256, 0, (cudaStream_t) stream>>>(x, gate, tokens, logits);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+#endif
 
 void router_bf16(const float* x, const uint16_t* gate, const float* bias, int n_tokens, const RouterArgs& a, float* logits,
                  int32_t* ids, float* weights, void* stream) {

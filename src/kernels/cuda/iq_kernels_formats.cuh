@@ -761,7 +761,10 @@ template<> struct Split<40> {   // NVFP4: vec_dot_nvfp4_q8_1 split; the per-expe
         const block_nvfp4* b = (const block_nvfp4*) vbq + kbx;
         W r;
 #pragma unroll
-        for (int i = 0; i < 2; ++i) r.v[i] = get_int_from_table_16(get_int_b4(b->qs, 2 * iqs + i), kvalues_fp4);
+        for (int i = 0; i < 2; ++i) {
+            const int q = get_int_b4(b->qs, 2 * iqs + i);
+            r.v[i] = BASALT_CUDA_CC == 110 ? mx4_signed_pair(q) : get_int_from_table_16(q, kvalues_fp4);
+        }
         r.d4 = nvfp4_scale_dev(b->d[iqs]);
         return r;
     }

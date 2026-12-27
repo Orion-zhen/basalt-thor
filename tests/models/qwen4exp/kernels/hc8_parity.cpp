@@ -291,6 +291,14 @@ int main(int argc, char** argv) {
         std::printf("  vs rounded copy in double: whole rel %.1e, sliced rel %.1e\n", exact_whole.rel(), exact_sliced.rel());
         expect(exact_whole.rel() < 2e-5 && exact_sliced.rel() < 2e-5, "the products against the rounded copy in double");
         expect(sliced, "row slices");
+#if BASALT_CUDA_CC == 110
+        // A3B down: the whole matrix uses tcgen05, the 128-row slices use warp MMA. Ignore the ldy padding.
+        if (a3b && s.key == kd) {
+            for (int64_t t = 0; t < s.T; ++t)
+                expect(std::memcmp(y1.data() + t * ldy, y2.data() + t * ldy, s.N * sizeof(float)) == 0,
+                       "A3B HC down bitwise vs row slices");
+        }
+#endif
         cudaFree(dX); cudaFree(Y0); cudaFree(Y1); cudaFree(Y2);
     }
 
