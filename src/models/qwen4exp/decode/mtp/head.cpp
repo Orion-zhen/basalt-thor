@@ -1,5 +1,6 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/weight_memory.hpp"
 #include "common.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/kernels/elementwise.hpp"
@@ -117,7 +118,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     const bool q4 = head->type() == GGML_Q8_0 && q4_mode() > 0;
     if (q4 && q4_mode() == 2 && q4_ == nullptr) {   // the whole vocabulary in Q4_0, no subset
         const size_t nb = (size_t) n_vocab_ * (size_t) (g_->n_embd / 32);
-        if (cudaMalloc((void**) &q4_, nb * 18) != cudaSuccess) { err = "mtp: the Q4 proposal head does not fit"; return false; }
+        if (alloc_weights((void**) &q4_, nb * 18) != cudaSuccess) { err = "mtp: the Q4 proposal head does not fit"; return false; }
         void* hw = const_cast<void*>(head->weights());   // a head in planes: read back in place, then packed again
         if (head->planes()) basalt::kernels::q80p_unpack(hw, (int) g_->n_embd, n_vocab_, nullptr);
         basalt::kernels::q80_to_q40(hw, q4_, (int64_t) nb, nullptr);
@@ -177,7 +178,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
             const bool mapped = draft_rows_mapped(head->type(), g_->n_embd);
             if (cudaMalloc((void**) &dvocab_, map.size() * 4) != cudaSuccess ||
-                (!mapped && cudaMalloc((void**) &dhead_, (size_t) (n_dvocab_ * row_bytes)) != cudaSuccess) ||
+                (!mapped && alloc_weights((void**) &dhead_, (size_t) (n_dvocab_ * row_bytes)) != cudaSuccess) ||
                 (n_xcap_ > 0 && cudaMalloc((void**) &dxids_, (size_t) n_xcap_ * 4) != cudaSuccess)) {
                 err = "mtp: the draft head does not fit";
                 // the map, the copy unless mapped, the context rows' ids and the leading rows' 2-bit copy
@@ -210,7 +211,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                              (double) (n_dvocab_ * row_bytes) / 1048576.0);
                 if (q4) {   // the subset's rows in Q4_0, scored in their place
                     const size_t nb = (size_t) n_dvocab_ * (size_t) (g_->n_embd / 32);
-                    if (cudaMalloc((void**) &q4_, nb * 18) != cudaSuccess) {
+                    if (alloc_weights((void**) &q4_, nb * 18) != cudaSuccess) {
                         err = "mtp: the Q4 proposal head does not fit";
                         return false;
                     }

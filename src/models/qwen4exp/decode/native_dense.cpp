@@ -4,6 +4,7 @@
 #include "basalt/core/start_refusal.hpp"
 #include <cstdlib>
 #include "basalt/core/weights.hpp"
+#include "basalt/core/weight_memory.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/platform/memory.hpp"
@@ -40,7 +41,7 @@ bool eligible(const basalt::TensorInfo& tensor, bool include_ple_key) {
     for (const char* suffix : suffixes) if (name.ends_with(suffix)) return true;
     return false;
 }
-struct DeviceFree { void operator()(void* p) const { if (p) cudaFree(p); } };
+struct DeviceFree { void operator()(void* p) const { if (p) free_weights(p); } };
 using DevicePtr = std::unique_ptr<void, DeviceFree>;
 struct Pending {
     WeightRef* ref;
@@ -141,7 +142,7 @@ bool NativeDense::keep_unquantized_ple_key(const PackFiles& pack, std::set<std::
 
 NativeDense::~NativeDense() {
     if (scratch_) cudaFree(scratch_);
-    for (void* p : allocs_) cudaFree(p);
+    for (void* p : allocs_) free_weights(p);
 }
 
 namespace {
@@ -181,7 +182,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         void* slab_base = slab_at;
         if (slab_base == nullptr) {
             void* a = nullptr;
-            if (plan_total > 0 && cudaMalloc(&a, slab_bytes) == cudaSuccess) slab.reset(a);
+            if (plan_total > 0 && alloc_weights(&a, slab_bytes) == cudaSuccess) slab.reset(a);
             else (void) cudaGetLastError();
             slab_base = slab.get();
         }
@@ -270,7 +271,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     return false;
                 } else {
                     void* allocation = nullptr;
-                    if (cudaMalloc(&allocation, bytes) == cudaSuccess) own.reset(allocation);
+                    if (alloc_weights(&allocation, bytes) == cudaSuccess) own.reset(allocation);
                     where = allocation;
                 }
                 if (where == nullptr) {

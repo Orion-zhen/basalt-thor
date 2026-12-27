@@ -1,26 +1,34 @@
 // tests/core/expert_tier_grow_test_ext.inc - cases 9a..9f (weighted ext_, explicit cap, cold-tie eviction,
 // grouped mixed-swap issue, contiguous-tail ext_ scratch loans, and their refill behind the windows), included inside case 9 of expert_tier_grow_test.cpp.
 
-            // 9a. Weighted ext_ under automatic single-card mixed-home sizing + shrink/grow(live_fit).
-            {
-                uint64_t fb = 0, tb = 0;
-                CHECK(core::device_memory(-1, fb, tb, why));
-                auto sp = make_spec(0, /*keep_homes=*/true, "weighted-ext-homes");
+            auto check_mixed = [&](core::ExpertTierSpec sp, uint64_t extra_room, auto check) {
                 sp.diag_tier_ram = -1;
                 sp.diag_tier_vram = -1;
-                sp.weight_home_copies = true;
-                sp.layer_weights = {1.8f, 1.4f, 0.5f, 0.3f};
+                auto tier = std::make_unique<core::ExpertTier>(std::move(sp));
+#if defined(BASALT_TEST_TIER_BUDGET)
+                budget_tier = tier.get();
+#endif
+                uint64_t fb = 0, tb = 0;
+                CHECK(core::device_memory(-1, fb, tb, why));
                 core::ExpertTier::Reserve res;
                 res.homes = fb - home_room;
-                res.beside_homes = fb - total_room;
-                res.modules = 0;
-                auto tier_p = std::make_unique<core::ExpertTier>(sp);
-                auto& tier = *tier_p;
+                res.beside_homes = fb - (total_room + extra_room);
                 core::LoadPlan plan;
                 core::Loader loader;
-                const bool ok = tier.open(res, h_rows, plan, err) && loader.run(plan, err) && tier.attach(err);
+                const bool ok = tier->open(res, h_rows, plan, err) && loader.run(plan, err) && tier->attach(err);
                 CHECK(ok);
-                if (ok) {
+                if (ok) check(*tier);
+#if defined(BASALT_TEST_TIER_BUDGET)
+                budget_tier = nullptr;
+#endif
+            };
+
+            // 9a. Weighted ext_ under automatic single-card mixed-home sizing + shrink/grow(live_fit).
+            {
+                auto sp = make_spec(0, /*keep_homes=*/true, "weighted-ext-homes");
+                sp.weight_home_copies = true;
+                sp.layer_weights = {1.8f, 1.4f, 0.5f, 0.3f};
+                check_mixed(sp, 0, [&](core::ExpertTier& tier) {
                     const uint64_t ep0 = tier.backing_epoch();
                     const int64_t nh = tier.main_card_homes();
                     const int64_t full_slots = tier.slots();
@@ -54,56 +62,28 @@
                     const uint64_t ep2 = tier.backing_epoch();
                     CHECK(ep2 > ep1 && tier.slots() == full_slots);
                     CHECK(verify_all_resident(tier, 0, data, blob, n_res) && n_res == full_slots);
-                }
+                });
             }
 
             // 9b. Explicit expert_cache cap stays uniform per layer even when weight_home_copies is enabled.
             {
-                uint64_t fb = 0, tb = 0;
-                CHECK(core::device_memory(-1, fb, tb, why));
                 auto sp = make_spec(0, /*keep_homes=*/true, "weighted-ext-capped");
-                sp.diag_tier_ram = -1;
-                sp.diag_tier_vram = -1;
                 sp.weight_home_copies = true;
                 sp.layer_weights = {1.8f, 1.4f, 0.5f, 0.3f};
                 sp.expert_cache = kLayers * 20;
-                core::ExpertTier::Reserve res;
-                res.homes = fb - home_room;
-                res.beside_homes = fb - (total_room + (4ull << 20));
-                res.modules = 0;
-                auto tier_p = std::make_unique<core::ExpertTier>(sp);
-                auto& tier = *tier_p;
-                core::LoadPlan plan;
-                core::Loader loader;
-                const bool ok = tier.open(res, h_rows, plan, err) && loader.run(plan, err) && tier.attach(err);
-                CHECK(ok);
-                if (ok) {
+                check_mixed(sp, 4ull << 20, [&](core::ExpertTier& tier) {
                     const int c0 = count_layer(tier, 0);
                     CHECK(c0 == 20);
                     for (int l = 1; l < kLayers; ++l) CHECK(count_layer(tier, l) == c0);
-                }
+                });
             }
 
             // 9c. prefer_copy_on_cold_tie evicts a cold ext_ copy slot rather than swapping a zero-lookup base home.
             for (bool prefer_copy : {false, true}) {
-                uint64_t fb = 0, tb = 0;
-                CHECK(core::device_memory(-1, fb, tb, why));
                 auto sp = make_spec(0, /*keep_homes=*/true, prefer_copy ? "cold-tie-copy" : "cold-tie-base");
-                sp.diag_tier_ram = -1;
-                sp.diag_tier_vram = -1;
                 sp.victim_half_life = 64;
                 sp.prefer_copy_on_cold_tie = prefer_copy;
-                core::ExpertTier::Reserve res;
-                res.homes = fb - home_room;
-                res.beside_homes = fb - total_room;
-                res.modules = 0;
-                auto tier_p = std::make_unique<core::ExpertTier>(sp);
-                auto& tier = *tier_p;
-                core::LoadPlan plan;
-                core::Loader loader;
-                const bool ok = tier.open(res, h_rows, plan, err) && loader.run(plan, err) && tier.attach(err);
-                CHECK(ok);
-                if (ok) {
+                check_mixed(sp, 0, [&](core::ExpertTier& tier) {
                     const int nh = (int) tier.main_card_homes();
                     CHECK(nh > 0 && tier.mapped_ext() > 0);
                     std::vector<int> home_ids;
@@ -128,30 +108,16 @@
                         if (prefer_copy) CHECK(homes_kept == nh);
                         else CHECK(homes_kept == nh - 1);
                     }
-                }
+                });
             }
 
             // 9d. Same-group issue_after_layers(0, kLayers, ev) overlaps a 2-way home swap and an independent
             // copy-slot promotion behind one real CUDA event, preserving device and evicted-home host RAM bytes.
             {
-                uint64_t fb = 0, tb = 0;
-                CHECK(core::device_memory(-1, fb, tb, why));
                 auto sp = make_spec(0, /*keep_homes=*/true, "grouped-issue-mix");
-                sp.diag_tier_ram = -1;
-                sp.diag_tier_vram = -1;
                 sp.victim_half_life = 64;
                 sp.prefer_copy_on_cold_tie = false;
-                core::ExpertTier::Reserve res;
-                res.homes = fb - home_room;
-                res.beside_homes = fb - total_room;
-                res.modules = 0;
-                auto tier_p = std::make_unique<core::ExpertTier>(sp);
-                auto& tier = *tier_p;
-                core::LoadPlan plan;
-                core::Loader loader;
-                const bool ok = tier.open(res, h_rows, plan, err) && loader.run(plan, err) && tier.attach(err);
-                CHECK(ok);
-                if (ok) {
+                check_mixed(sp, 0, [&](core::ExpertTier& tier) {
                     // Layer 1: keep ext_ slots cold and promote one miss -> home swap (prefer_copy=false picks base home).
                     // Layer 2: touch all base homes so they are warm while ext_ stays cold -> 1-way copy-slot promotion.
                     int32_t miss1 = -1, miss2 = -1;
@@ -214,32 +180,18 @@
                         if (ev) cudaEventDestroy(ev);
                         if (st) cudaStreamDestroy(st);
                     }
-                }
+                });
             }
 
             // 9e. Depth-interleaved contiguous-tail ext_ scratch loan: partial tail borrow, canary overwrite of
             // borrowed bytes, untouched kReadPast guard verification, residual promotion safety during loan,
             // exact reclaim/restore, and full-tail (0-kept) loan + reclaim.
             {
-                uint64_t fb = 0, tb = 0;
-                CHECK(core::device_memory(-1, fb, tb, why));
                 auto sp = make_spec(0, /*keep_homes=*/true, "ext-tail-loan");
-                sp.diag_tier_ram = -1;
-                sp.diag_tier_vram = -1;
                 sp.weight_home_copies = true;
                 sp.layer_weights = {1.8f, 1.4f, 0.5f, 0.3f};
                 sp.victim_half_life = 64;
-                core::ExpertTier::Reserve res;
-                res.homes = fb - home_room;
-                res.beside_homes = fb - total_room;
-                res.modules = 0;
-                auto tier_p = std::make_unique<core::ExpertTier>(sp);
-                auto& tier = *tier_p;
-                core::LoadPlan plan;
-                core::Loader loader;
-                const bool ok = tier.open(res, h_rows, plan, err) && loader.run(plan, err) && tier.attach(err);
-                CHECK(ok);
-                if (ok) {
+                check_mixed(sp, 0, [&](core::ExpertTier& tier) {
                     const int64_t nh = tier.main_card_homes();
                     const int64_t full_slots = tier.slots();
                     const uint64_t full_ext_b = (uint64_t) tier.mapped_ext();
@@ -369,32 +321,18 @@
                     CHECK(tier.mapped_ext() > 0);
                     CHECK(tier.most_off_without_ext(kLayers) == kExperts - nh);
                     CHECK(verify_all_resident(tier, 0, data, blob, n_restored) && n_restored == full_slots);
-                }
+                });
             }
 
             // 9f. With refill_beside_windows a returned loan and a regrown arena open empty, and refill() brings the displaced
             // experts back a few a call: the same ones, bit-exact, each on the card only once it has landed.
             {
-                uint64_t fb = 0, tb = 0;
-                CHECK(core::device_memory(-1, fb, tb, why));
                 auto sp = make_spec(0, /*keep_homes=*/true, "refill-beside-windows");
-                sp.diag_tier_ram = -1;
-                sp.diag_tier_vram = -1;
                 sp.weight_home_copies = true;
                 sp.refill_beside_windows = true;
                 sp.layer_weights = {1.8f, 1.4f, 0.5f, 0.3f};
                 sp.victim_half_life = 64;
-                core::ExpertTier::Reserve res;
-                res.homes = fb - home_room;
-                res.beside_homes = fb - total_room;
-                res.modules = 0;
-                auto tier_p = std::make_unique<core::ExpertTier>(sp);
-                auto& tier = *tier_p;
-                core::LoadPlan plan;
-                core::Loader loader;
-                const bool ok = tier.open(res, h_rows, plan, err) && loader.run(plan, err) && tier.attach(err);
-                CHECK(ok);
-                if (ok) {
+                check_mixed(sp, 0, [&](core::ExpertTier& tier) {
                     const int64_t homes = kLayers * tier.main_card_homes(), full = tier.slots();
                     const auto on_card = [&] {
                         std::vector<uint8_t> v;
@@ -427,5 +365,5 @@
                     tier.shrink();
                     CHECK(tier.slots() == homes && tier.grow(/*live_fit=*/true) && tier.slots() == full);
                     refilled();
-                }
+                });
             }

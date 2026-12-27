@@ -2,6 +2,7 @@
 #include "basalt/models/qwen4exp/decode/dmtp.hpp"
 
 #include "basalt/core/device_take.hpp"
+#include "basalt/core/weight_memory.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
@@ -41,7 +42,7 @@ constexpr int kGgmlQ8_0 = 8;
 DmtpDrafter::~DmtpDrafter() {
     for (cudaGraphExec_t e : gexec_)
         if (e) cudaGraphExecDestroy(e);
-    for (void* p : allocs_) cudaFree(p);
+    for (void* p : allocs_) free_weights(p);
     if (h_meta_) cudaFreeHost(h_meta_);
     if (h_ids_) cudaFreeHost(h_ids_);
     if (h_conf_) cudaFreeHost(h_conf_);

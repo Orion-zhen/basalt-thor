@@ -24,6 +24,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace basalt;
@@ -35,6 +36,21 @@ extern "C" cudaError_t __real_cudaStreamSynchronize(cudaStream_t stream);
 extern "C" cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t stream) {
     const cudaError_t result = __real_cudaStreamSynchronize(stream);
     if (result == cudaSuccess && fail_bulk_sync.exchange(false)) return cudaErrorUnknown;
+    return result;
+}
+#endif
+
+#if defined(BASALT_TEST_TIER_BUDGET)
+// Case 9 needs a small device budget independent of host RAM. On Thor gpu_mem_info caps
+// host availability at the runtime total, so report the remaining budget as that cap.
+static thread_local const core::ExpertTier* budget_tier = nullptr;
+extern "C" cudaError_t __real_cudaMemGetInfo(size_t* free_b, size_t* total_b);
+extern "C" cudaError_t __wrap_cudaMemGetInfo(size_t* free_b, size_t* total_b) {
+    const cudaError_t result = __real_cudaMemGetInfo(free_b, total_b);
+    if (budget_tier) {
+        const size_t used = budget_tier->mapped_base() + budget_tier->mapped_ext() + budget_tier->ext_lent_bytes();
+        *free_b = *total_b = (128ull << 20) - used;
+    }
     return result;
 }
 #endif

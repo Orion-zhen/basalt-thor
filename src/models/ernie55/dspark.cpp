@@ -73,7 +73,7 @@ std::unique_ptr<ErnieDsparkDrafter> ErnieDsparkDrafter::plan_load(const ErnieMod
         p->gpu_cache[(size_t) s].init(cache_cap, p->dp.n_expert, p->dp.blob_bytes);
         if (cache_cap > 0) {
             const size_t pool_bytes = (size_t) cache_cap * p->dp.blob_bytes;
-            if (!ck(cudaMalloc(&p->gpu_cache[(size_t) s].dev_pool, pool_bytes), "dspark gpu cache", err))
+            if (!ck(core::alloc_weights((void**) &p->gpu_cache[(size_t) s].dev_pool, pool_bytes), "dspark gpu cache", err))
                 return nullptr;
             p->dev_bytes += pool_bytes;
         }
@@ -135,7 +135,7 @@ std::unique_ptr<ErnieDsparkDrafter> ErnieDsparkDrafter::plan_load(const ErnieMod
             d.bytes = t.bytes / 2;
         }
         const uint64_t pad = (d.type == kTypeQ8_0) ? 256 : 0;
-        if (!ck(cudaMalloc(&d.ptr, d.bytes + pad), name.c_str(), err)) return nullptr;
+        if (!ck(core::alloc_weights(&d.ptr, d.bytes + pad), name.c_str(), err)) return nullptr;
         if (pad) cudaMemset((uint8_t*) d.ptr + d.bytes, 0, pad);
         core::LoadItem it;
         it.file = file_handle;

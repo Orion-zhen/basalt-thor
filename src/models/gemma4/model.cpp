@@ -12,6 +12,7 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/core/weight_memory.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/loader.hpp"
@@ -259,14 +260,14 @@ Gemma4Model::~Gemma4Model() {
     tier_.reset();
     if (clear_stream_) cudaStreamDestroy(clear_stream_);
     if (tier_rows_) cudaFreeHost(tier_rows_);
-    for (void* p : dev_) cudaFree(p);
+    for (void* p : dev_) core::free_weights(p);
     if (embd_host_) cudaFreeHost(embd_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
 }
 
 void* Gemma4Model::device_buf(uint64_t bytes) {
     void* p = nullptr;
-    if (cudaMalloc(&p, bytes) != cudaSuccess) return nullptr;
+    if (core::alloc_weights(&p, bytes) != cudaSuccess) return nullptr;
     dev_.push_back(p);
     return p;
 }

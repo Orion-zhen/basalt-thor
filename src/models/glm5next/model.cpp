@@ -3,6 +3,7 @@
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/weight_memory.hpp"
 #include "basalt/artifact/gguf_reader.hpp"   // ggml_type_name, for the expert types a pack carries
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/log.hpp"
@@ -48,7 +49,7 @@ GlmModel::~GlmModel() {
     tier_.reset();
     draft_tier_.reset();
     for (auto& [name, t] : dev_)
-        if (t.ptr) cudaFree(t.ptr);
+        if (t.ptr) core::free_weights(t.ptr);
     if (h_rows_) cudaFreeHost(h_rows_);
     if (h_act_) cudaFreeHost(h_act_);
     if (read_fd_ >= 0) platform::close_fd(read_fd_);
@@ -91,7 +92,7 @@ bool GlmModel::load(const std::string& path, core::LoadPlan& plan, std::string& 
         d.type = t.type;
         d.bytes = t.bytes;
         d.shape = t.shape;
-        if (cudaMalloc(&d.ptr, d.bytes) != cudaSuccess) {
+        if (core::alloc_weights(&d.ptr, d.bytes) != cudaSuccess) {
             err = "out of device memory loading " + name;
             return false;
         }
@@ -116,7 +117,7 @@ bool GlmModel::load(const std::string& path, core::LoadPlan& plan, std::string& 
         d.type = t.type;
         d.bytes = t.bytes;
         d.shape = t.shape;
-        if (cudaMalloc(&d.ptr, d.bytes) != cudaSuccess) {
+        if (core::alloc_weights(&d.ptr, d.bytes) != cudaSuccess) {
             err = "out of device memory loading " + name;
             return false;
         }

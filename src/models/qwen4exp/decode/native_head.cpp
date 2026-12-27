@@ -2,6 +2,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/weight_memory.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -22,10 +23,10 @@
 namespace basalt::core {
 
 NativeHead::~NativeHead() {
-    if (i8p_) cudaFree(i8p_);
+    if (i8p_) free_weights(i8p_);
     if (vproxy_) cudaFree(vproxy_);
     if (scratch_) cudaFree(scratch_);
-    if (weights_) cudaFree(weights_);
+    if (weights_) free_weights(weights_);
 }
 
 bool NativeHead::plan_form(const std::vector<std::string>& shards, const ModelFile& mf, Form& out, std::string& err) {
@@ -94,12 +95,12 @@ bool NativeHead::load(const std::vector<std::string>& shards, const ModelFile& m
         if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
         void* weights = nullptr;
         void* scratch = nullptr;
-        cudaError_t status = cudaMalloc(&weights, bytes);
+        cudaError_t status = alloc_weights(&weights, bytes);
         if (status == cudaSuccess)
             status = cudaMalloc(&scratch, basalt::kernels::native_q8_1_bytes((int) n_in, 1));
         if (status != cudaSuccess) {
             if (scratch) cudaFree(scratch);
-            if (weights) cudaFree(weights);
+            if (weights) free_weights(weights);
             err = std::string("native head upload: ") + cudaGetErrorString(status);
             return false;
         }
@@ -154,9 +155,9 @@ bool NativeHead::load_i8(const ModelFile& mf, int64_t n_in, int64_t n_out, LoadP
     n_out_ = (int) n_out;
     bytes_ = basalt::kernels::w8a8_plane_bytes(n_out_, n_in_);
     void* p = nullptr;
-    if (cudaMalloc(&p, bytes_) != cudaSuccess ||
+    if (alloc_weights(&p, bytes_) != cudaSuccess ||
         cudaMalloc(&scratch_, basalt::kernels::native_q8_1_bytes((int) n_in, 1)) != cudaSuccess) {
-        if (p != nullptr) cudaFree(p);
+        if (p != nullptr) free_weights(p);
         cudaGetLastError();
         err = "native head: no room for the int8 head";
         return false;
@@ -251,7 +252,7 @@ const NativeEmbed* native_embed() { return g_embed; }
 NativeEmbed::~NativeEmbed() {
     if (hot_) cudaFree(hot_);
     if (host_) cudaFreeHost(host_);
-    else if (dev_) cudaFree(const_cast<void*>(dev_));   // the VRAM fallback below
+    else if (dev_) free_weights(const_cast<void*>(dev_));   // the VRAM fallback below
 }
 
 bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, LoadPlan& reads, std::string& err) {
@@ -288,7 +289,7 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
             cudaGetLastError();
             host_ = nullptr;
             void* d = nullptr;
-            if (cudaMalloc(&d, bytes_) != cudaSuccess) {
+            if (alloc_weights(&d, bytes_) != cudaSuccess) {
                 cudaGetLastError();
                 err = "native embedding: cannot pin " + std::to_string(bytes_ >> 20) + " MiB, nor place it in VRAM";
                 return false;

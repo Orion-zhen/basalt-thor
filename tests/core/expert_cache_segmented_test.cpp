@@ -3,9 +3,12 @@
 // A slot at or past the live count rejects (null) until a grow maps it again.  Uniform and sized slots; a sized one
 // stays only with the bytes the kernels read past it.
 // Needs a CUDA device with virtual memory management (exits 77 without one).
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vmm.hpp"
 
+#include <cuda.h>
 #include <cuda_runtime.h>
 
 #include <chrono>
@@ -171,6 +174,31 @@ int main() {
         if (!c.restore(0, 8, 8) || c.slot_of(0, 8) != 8) return fail("restore after the grow");
         if (c.restore(0, 16, 9) || c.restore(1, 0, 9)) return fail("restore out of range");
         c.close();
+    }
+    // A fixed Thor cache spans distinct physical allocations without becoming lendable.
+    if (basalt::core::kCudaCC == 110 && n == 1) {
+        constexpr int64_t piece = 256ll << 20;
+        basalt::core::ExpertCache c;
+        std::string err;
+        if (!c.open_sized({piece - 256, 512}, 1, 2, err)) return fail("fixed open", err);
+        uint8_t* const slot = c.device_slot(1);
+        if (c.slots() != 2 || c.admit(0, 0) != 0 || c.admit(0, 1) != 1 || slot != c.device_slot(0) + piece - 256 ||
+            c.segmented() || c.elastic_bytes() || c.shrink(0, err))
+            return fail("fixed cache layout");
+        decltype(&cuMemRetainAllocationHandle) retain = nullptr;
+        if (!basalt::core::vmm::driver_entry("cuMemRetainAllocationHandle", retain)) return fail("retain entry");
+        CUmemGenericAllocationHandle a = 0, b = 0;
+        const bool mapped = retain(&a, slot) == CUDA_SUCCESS && retain(&b, slot + 256) == CUDA_SUCCESS;
+        basalt::core::vmm::release(a);
+        basalt::core::vmm::release(b);
+        if (!mapped || a == b) return fail("fixed cache did not split at 256 MiB");
+        std::vector<uint8_t> data(512 + c.kReadPast), back(data.size());
+        for (size_t i = 0; i < 512; ++i) data[i] = (uint8_t) (i / 2 + 1);
+        if (cudaMemcpy(slot, data.data(), 512, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(back.data(), slot, back.size(), cudaMemcpyDeviceToHost) != cudaSuccess || data != back)
+            return fail("fixed cache cross-piece copy");
+        c.close();
+        if (retain(&a, slot) == CUDA_SUCCESS || retain(&b, slot + 256) == CUDA_SUCCESS) return fail("fixed cache still mapped");
     }
     // the default (no segment size): one allocation, shrink refused
     basalt::core::ExpertCache d;

@@ -8,6 +8,7 @@
 #include "basalt/core/tier_policy.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/weight_memory.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/pack_json.hpp"
 #include "models/deepseek41/model.hpp"
@@ -134,7 +135,7 @@ DsModel::~DsModel() {
     for (auto& [name, t] : dev_) {
         if (!t.ptr) continue;
         core::OnDevice here(t.device);
-        cudaFree(t.ptr);
+        core::free_weights(t.ptr);
     }
     if (embd_fd_ >= 0) platform::close_fd(embd_fd_);
     if (experts_fd_ >= 0) platform::close_fd(experts_fd_);
@@ -160,7 +161,7 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         const int tl = model::pack_json::tensor_layer(name);
         d.device = card_device(tl >= 0 ? card_of(tl) : head_card());
         core::OnDevice here(d.device);
-        if (cudaMalloc(&d.ptr, d.bytes) != cudaSuccess) {
+        if (core::alloc_weights(&d.ptr, d.bytes) != cudaSuccess) {
             err = "out of device memory loading " + name;
             return false;
         }

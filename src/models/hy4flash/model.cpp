@@ -11,6 +11,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/weight_memory.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/pack_json.hpp"
@@ -115,7 +116,7 @@ Hy4Model::~Hy4Model() {
         void* p = t.q8_planes_base ? (t.q8_planes_row0 == 0 ? t.q8_planes_base : nullptr) : t.ptr;
         if (p) {
             const core::OnDevice dev(t.device >= 0 ? t.device : device_);
-            cudaFree(p);
+            core::free_weights(p);
         }
     }
     if (fd_ >= 0) platform::close_fd(fd_);
@@ -582,9 +583,9 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
         // the prompt products (MMQ) read the last row of a matrix whose rows are not a multiple of 256 values on to the next
         // multiple: zeros past the end, so the read stays inside the allocation wherever it lies
         const uint64_t past = !t.shape.empty() && prefill::mmq::supported(d.type) ? prefill::mmq::read_past_bytes(d.type, (int64_t) t.shape[0]) : 0;
-        if (cudaMalloc(&d.ptr, d.bytes + past) != cudaSuccess) return {model::Status::Error, "hy4flash: out of device memory loading " + name};
+        if (core::alloc_weights(&d.ptr, d.bytes + past) != cudaSuccess) return {model::Status::Error, "hy4flash: out of device memory loading " + name};
         if (past > 0 && cudaMemset((uint8_t*) d.ptr + d.bytes, 0, past) != cudaSuccess) {
-            cudaFree(d.ptr);
+            core::free_weights(d.ptr);
             return {model::Status::Error, "hy4flash: cannot clear the tail of " + name};
         }
         core::LoadItem it;
@@ -765,7 +766,7 @@ model::Result Hy4Model::attach(const model::LoadRequest&, std::vector<std::uniqu
                 const size_t codes_a = (size_t) n_a * (size_t) n_in, codes_b = (size_t) n_b * (size_t) n_in;
                 const size_t sc_a = (size_t) n_a * (size_t) (n_in / 32) * 2, sc_b = (size_t) n_b * (size_t) (n_in / 32) * 2;
                 void* packed = nullptr;
-                if (cudaMalloc(&packed, (size_t) (a.bytes + b.bytes)) != cudaSuccess) {
+                if (core::alloc_weights(&packed, (size_t) (a.bytes + b.bytes)) != cudaSuccess) {
                     cudaGetLastError();
                     return {};   // fall back to standalone in-place conversion on tight VRAM
                 }
@@ -780,12 +781,12 @@ model::Result Hy4Model::attach(const model::LoadRequest&, std::vector<std::uniqu
                          basalt::core::device_copy(dst + codes_a + codes_b + sc_a, src + codes_b, sc_b, cudaMemcpyDeviceToDevice) == cudaSuccess;
                 }
                 if (!ok) {
-                    cudaFree(packed);
+                    core::free_weights(packed);
                     return {model::Status::Error, "hy4flash: device copy failed packing " + na + " + " + nb};
                 }
                 cudaDeviceSynchronize();
-                cudaFree(a.ptr);
-                cudaFree(b.ptr);
+                core::free_weights(a.ptr);
+                core::free_weights(b.ptr);
                 a.ptr = dst;
                 a.q8_planes = true;
                 a.q8_planes_base = packed;

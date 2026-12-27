@@ -1,5 +1,6 @@
 // src/models/deepseek41/dspark_load.cpp - the DSpark drafter's GGUF check, weight loading, scratch sizing and teardown.
 #include "models/deepseek41/dspark_internal.hpp"
+#include "basalt/core/weight_memory.hpp"
 
 namespace basalt::models::deepseek41 {
 namespace {
@@ -44,7 +45,7 @@ DsparkDrafter::Impl::~Impl() {
     if (stage_st) cudaStreamSynchronize(stage_st);
     if (br_st) cudaStreamSynchronize(br_st);
     if (st) cudaStreamSynchronize(st);
-    for (void* p : allocs) cudaFree(p);
+    for (void* p : allocs) core::free_weights(p);
     if (owned_vproxy) cudaFree(owned_vproxy);
     if (vhead_ws) cudaFree(vhead_ws);
     if (h_feat) cudaFreeHost(h_feat);
@@ -89,9 +90,9 @@ DsparkDrafter::Impl::~Impl() {
     if (st) cudaStreamDestroy(st);
 }
 
-bool DsparkDrafter::Impl::alloc(void** p, size_t bytes) {
+bool DsparkDrafter::Impl::alloc(void** p, size_t bytes, bool weight) {
     void* v = nullptr;
-    if (cudaMalloc(&v, bytes) != cudaSuccess) return false;
+    if ((weight ? core::alloc_weights(&v, bytes) : cudaMalloc(&v, bytes)) != cudaSuccess) return false;
     cudaMemset(v, 0, bytes);
     allocs.push_back(v);
     *p = v;
@@ -99,7 +100,7 @@ bool DsparkDrafter::Impl::alloc(void** p, size_t bytes) {
 }
 
 bool DsparkDrafter::Impl::upload(const void* src, size_t bytes, void** dst, size_t pad) {
-    if (bytes == 0 || !alloc(dst, bytes + pad)) return false;
+    if (bytes == 0 || !alloc(dst, bytes + pad, true)) return false;
     return basalt::core::device_copy(*dst, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
 }
 
@@ -158,7 +159,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         reads->add(it);
     };
     const auto upload_t = [&](const TensorInfo& t, size_t bytes, void** dst, size_t pad = 0) {
-        if (bytes == 0 || !alloc(dst, bytes + pad)) return false;
+        if (bytes == 0 || !alloc(dst, bytes + pad, true)) return false;
         queue(t.offset, bytes, *dst);
         return true;
     };
@@ -196,7 +197,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         if (!t) return false;
         w.type = (int) t->type;
         const size_t one = bytes_of(*t) / kExperts;
-        if (k.empty() || !alloc(&w.p, one * k.size() + kMxfp4Pad)) return false;
+        if (k.empty() || !alloc(&w.p, one * k.size() + kMxfp4Pad, true)) return false;
         for (size_t i = 0; i < k.size(); ++i) queue(t->offset + (uint64_t) k[i] * one, one, (uint8_t*) w.p + i * one);
         return true;
     };
@@ -208,7 +209,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
             return false;
         }
         const size_t row = row_floats * 4;
-        if (k.empty() || !alloc((void**) &p, row * k.size())) return false;
+        if (k.empty() || !alloc((void**) &p, row * k.size(), true)) return false;
         for (size_t i = 0; i < k.size(); ++i) queue(t->offset + (uint64_t) k[i] * row, row, (uint8_t*) p + i * row);
         return true;
     };
@@ -272,7 +273,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         head.p = h->ptr;
         head_on_main = true;
     } else {
-        if (!alloc(&head.p, h->bytes)) {
+        if (!alloc(&head.p, h->bytes, true)) {
             err = "dspark: out of device memory (output matrix)";
             return false;
         }

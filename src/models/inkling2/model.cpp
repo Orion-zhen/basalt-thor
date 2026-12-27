@@ -17,6 +17,7 @@
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/mapped_table.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/core/weight_memory.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -149,7 +150,7 @@ InklingModel::~InklingModel() {
         cudaFree(p);
     }
     if (!peer_bufs_.empty()) cudaSetDevice(device_);
-    for (void* p : dev_) cudaFree(p);
+    for (void* p : dev_) core::free_weights(p);
     for (size_t g = 0; g < copy_maps_.size(); ++g) core::vmm::unmap(copies_va_ + g * copy_lay_.gran, copy_lay_.gran, copy_maps_[g]);
     if (copies_va_) core::vmm::release_range(copies_va_, copy_reserved_);
     if (loan_stage_) {
@@ -173,7 +174,7 @@ float* InklingModel::small(const std::string& name, uint64_t floats, core::LoadP
     }
     void* p = dst;
     if (!p) {
-        if (cudaMalloc(&p, t->bytes) != cudaSuccess) {
+        if (core::alloc_weights(&p, t->bytes) != cudaSuccess) {
             err = "out of device memory loading " + name;
             return nullptr;
         }
@@ -198,7 +199,7 @@ uint16_t* InklingModel::small_bf16(const std::string& name, uint64_t values, cor
     }
     void* p = dst;
     if (!p) {
-        if (cudaMalloc(&p, t->bytes) != cudaSuccess) {
+        if (core::alloc_weights(&p, t->bytes) != cudaSuccess) {
             err = "out of device memory loading " + name;
             return nullptr;
         }
@@ -252,7 +253,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "inkling2: " + e}; };
     auto device_buf = [&](uint64_t bytes) -> uint8_t* {
         void* p = nullptr;
-        if (cudaMalloc(&p, bytes) != cudaSuccess) return nullptr;
+        if (core::alloc_weights(&p, bytes) != cudaSuccess) return nullptr;
         dev_.push_back(p);
         return static_cast<uint8_t*>(p);
     };

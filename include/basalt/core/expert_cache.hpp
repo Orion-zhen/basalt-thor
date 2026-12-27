@@ -148,10 +148,10 @@ public:
     double gib() const { return (double) bytes() / 1073741824.0; }
 
     /// **HOT VRAM RESIZE, OPT-IN (--vram-elastic).**  With a segment size set before `open`/`open_sized`, the arena is
-    /// one reserved address range backed by physical segments of that size (CUDA virtual memory management) instead of
-    /// one cudaMalloc, so `shrink` can give the tail's VRAM back to the driver - for another program - and `grow` can
+    /// one reserved address range backed by independently resizable segments of that size (CUDA virtual memory management).
+    /// `shrink` can give the tail's VRAM back to the driver - for another program - and `grow` can
     /// take it again, while every slot keeps its address (the captured graphs, the verify plan's pointers and the
-    /// prompt path's loan all hold addresses into it).  0 (the default): one cudaMalloc.  A shrink retires every
+    /// prompt path's loan all hold addresses into it).  0 (the default): fixed unless a tail is set.  A shrink retires every
     /// residency entry in the tail, so a new admission never takes an unmapped slot and a lookup misses until a grow
     /// maps the tail again; the caller still removes those experts from its own host table, and after the grow's
     /// refill names each refilled expert again (`restore`).
@@ -288,7 +288,7 @@ private:
     bool shared_requested_ = false;
     uint64_t shared_bytes_ = 0;
     int64_t live_slots_ = 0;   // slots() - all of them unless shrunk
-    int64_t seg_req_ = 0;   // the segment size asked for (0: one cudaMalloc)
+    int64_t seg_req_ = 0;   // the segment size asked for (0: no uniform resizing)
     int64_t seg_ = 0;   // the segment size used (a multiple of the driver's granularity)
     uint64_t reserved_ = 0;   // the reserved address range's size
     std::vector<unsigned long long> segs_;   // each segment's physical handle (0: unmapped)

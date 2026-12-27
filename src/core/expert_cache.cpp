@@ -9,6 +9,7 @@
 
 #include <cuda_runtime.h>
 #include "basalt/core/vmm.hpp"
+#include "basalt/core/weight_memory.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -416,11 +417,12 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         }
     } else if (seg_req_ > 0 || tail_req_ > 0) {   // physical segments behind one address range (zeroed below)
         if (!open_segmented(want, err)) return false;
-    } else if (cudaMalloc((void**) &base_, (size_t) want) != cudaSuccess) {
+    } else if (const auto rc = alloc_weights((void**) &base_, (size_t) want); rc != cudaSuccess) {
+        (void) cudaGetLastError();
         base_ = nullptr;
         char buf[256];
-        std::snprintf(buf, sizeof buf, "ExpertCache: cudaMalloc(%.2f GiB) failed: %s",
-                      (double) want / 1073741824.0, cudaGetErrorString(cudaGetLastError()));
+        std::snprintf(buf, sizeof buf, "ExpertCache: allocation of %.2f GiB failed: %s",
+                      (double) want / 1073741824.0, cudaGetErrorString(rc));
         err = buf;
         return false;
     }
@@ -499,7 +501,7 @@ void ExpertCache::close() {
         release_segmented();
     } else if (base_ != nullptr) {
         if (shared()) vmm::free_host(base_, shared_bytes_);
-        else cudaFree(base_);
+        else free_weights(base_);
         shared_bytes_ = 0;
         base_ = nullptr;
     }

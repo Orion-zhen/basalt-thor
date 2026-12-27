@@ -12,6 +12,7 @@
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/weight_memory.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/ram_load.hpp"
@@ -87,7 +88,7 @@ model::Result InklingModel::discard_start_experts(size_t first_buffer) {
     };
     if (model::Result r = checked(cudaDeviceSynchronize(), "cudaDeviceSynchronize"); !r.ok()) return r;
     while (dev_.size() > first_buffer) {
-        if (model::Result r = checked(cudaFree(dev_.back()), "cudaFree"); !r.ok()) return r;
+        if (model::Result r = checked(core::free_weights(dev_.back()), "free_weights"); !r.ok()) return r;
         dev_.pop_back();
     }
     if (!release_expert_ranges()) return fail("cannot release expert mappings");
@@ -117,7 +118,7 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "inkling2: " + e}; };
     auto device_buf = [&](uint64_t bytes) -> uint8_t* {
         void* p = nullptr;
-        if (cudaMalloc(&p, bytes) != cudaSuccess) return nullptr;
+        if (core::alloc_weights(&p, bytes) != cudaSuccess) return nullptr;
         dev_.push_back(p);
         return static_cast<uint8_t*>(p);
     };

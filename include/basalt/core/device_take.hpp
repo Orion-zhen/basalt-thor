@@ -14,9 +14,10 @@ namespace basalt::core {
 
 /// `bytes` of device memory (16 at least), listed in `owned`.  Null, with `ok` false, when this take or one before it
 /// failed.
-inline void* device_take(std::vector<void*>& owned, size_t bytes, bool& ok) {
+inline void* device_take(std::vector<void*>& owned, size_t bytes, bool& ok,
+                         cudaError_t (*allocate)(void**, size_t) = cudaMalloc) {
     void* p = nullptr;
-    if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) {
+    if (!ok || allocate(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) {
         ok = false;
         return nullptr;
     }

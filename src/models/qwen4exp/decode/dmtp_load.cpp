@@ -1,6 +1,8 @@
 // src/models/qwen4exp/decode/dmtp_load.cpp - the DMTP drafter's config, byte plan and load.
 #include "basalt/models/qwen4exp/decode/dmtp.hpp"
 
+#include "basalt/core/device_take.hpp"
+#include "basalt/core/weight_memory.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
@@ -311,9 +313,14 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
     const auto& host = section.held ? *section.held : local;
     if (host.size() != section.bytes) { err = "dmtp: wrong section size"; return false; }
     bool ok = true;
+    auto weight = [&](size_t bytes) {
+        void* p = device_take(allocs_, bytes, ok, alloc_weights);
+        if (!p) (void) cudaGetLastError();
+        return p;
+    };
     // BF16: the section's bytes, as they are, to the device; rounded: each tensor on its own
     if (wf == DmtpWeights::Bf16) {
-        w_ = (uint8_t*) dev(section.bytes, ok);
+        w_ = (uint8_t*) weight(section.bytes);
         if (!ok || cudaMemcpy(w_, host.data(), section.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "dmtp: the weights do not fit on the device";
             return false;
@@ -334,7 +341,7 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
             m.w = w_ + off;
             return m;
         }
-        void* d = dev((size_t) elems * 2, ok);
+        void* d = weight((size_t) elems * 2);
         if (!ok || cudaMemcpy(d, host.data() + off, (size_t) elems * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "dmtp: the weights do not fit on the device";
             return m;
@@ -366,7 +373,7 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
                 ok = false;
             }
         }
-        void* d = dev((size_t) mat_bytes(f, rows, K), ok);
+        void* d = weight((size_t) mat_bytes(f, rows, K));
         float* sc = f == wg::Format::Nvfp4 ? (float*) dev(16, ok) : nullptr;
         if (!ok) { err = "dmtp: the weights do not fit on the device"; return m; }
         q8h.resize(qb);
@@ -420,7 +427,7 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
             }
         if (big_ == wg::Format::Bf16) {
             Mat m;
-            m.w = (const uint8_t*) dev((size_t) 2 * AQ * N * 2, ok);
+            m.w = (const uint8_t*) weight((size_t) 2 * AQ * N * 2);
             if (!ok || cudaMemcpy((void*) m.w, v.data(), (size_t) 2 * AQ * N * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
                 err = "dmtp: the weights do not fit on the device";
                 return Mat{};

@@ -12,6 +12,7 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/core/weight_memory.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
@@ -140,7 +141,7 @@ void MuseGlimmerModel::release_dev_from(size_t mark) {
     for (size_t i = dev_.size(); i > mark; --i) {
         const auto& [d, p] = dev_[i - 1];
         const core::OnDevice on(d);
-        cudaFree(p);
+        core::free_weights(p);
     }
     if (mark < dev_.size()) dev_.resize(mark);
     load_dev_ = device_;
@@ -149,7 +150,7 @@ void MuseGlimmerModel::release_dev_from(size_t mark) {
 void* MuseGlimmerModel::device_buf(uint64_t bytes) {
     const core::OnDevice on(load_dev_);
     void* p = nullptr;
-    if (cudaMalloc(&p, bytes) != cudaSuccess) return nullptr;
+    if (core::alloc_weights(&p, bytes) != cudaSuccess) return nullptr;
     dev_.push_back({load_dev_, p});
     return p;
 }

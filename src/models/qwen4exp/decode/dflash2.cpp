@@ -2,6 +2,7 @@
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 
 #include "basalt/core/device_take.hpp"
+#include "basalt/core/weight_memory.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
@@ -54,7 +55,7 @@ void Dflash2Drafter::destroy_batch_graphs() {
 
 Dflash2Drafter::~Dflash2Drafter() {
     destroy_batch_graphs();
-    for (void* p : allocs_) cudaFree(p);
+    for (void* p : allocs_) free_weights(p);
     if (h_meta_) cudaFreeHost(h_meta_);
     if (h_ids_) cudaFreeHost(h_ids_);
     if (h_conf_) cudaFreeHost(h_conf_);

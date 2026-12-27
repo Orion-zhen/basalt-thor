@@ -61,7 +61,6 @@ struct Context {
     uint64_t* expert_total_bytes = nullptr;
     uint64_t* cuda0_fixed_bytes = nullptr;
     uint64_t cuda0_post_sessions_bytes = 0;   ///< CUDA0 fixed allocations after sessions() (drafter, head)
-    void ** arena = nullptr;
     basalt::core::WeightTable* wt = nullptr;
     int32_t ** d_mrope = nullptr;
     std::vector<int32_t>* mrope_host = nullptr;

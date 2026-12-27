@@ -5,6 +5,7 @@
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/weight_memory.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -217,9 +218,9 @@ struct ErnieDsparkDrafter::Impl {
         if (stage_gpu_ev) cudaEventDestroy(stage_gpu_ev);
         if (promote_stream) cudaStreamDestroy(promote_stream);
         for (auto& [k, t] : dev)
-            if (t.ptr) cudaFree(t.ptr);
+            if (t.ptr) core::free_weights(t.ptr);
         if (experts_pinned) cudaFreeHost(experts_pinned);
-        for (auto& c : gpu_cache) dfree(c.dev_pool);
+        for (auto& c : gpu_cache) if (c.dev_pool) core::free_weights(c.dev_pool);
         for (auto& w : windows)
             for (uint16_t* r : w.ctx_ring) dfree(r);
         dfree(d_pos); dfree(d_res_a); dfree(d_res_b); dfree(d_x_in); dfree(d_x_norm); dfree(d_sub_out);

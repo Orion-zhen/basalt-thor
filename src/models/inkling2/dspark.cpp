@@ -7,6 +7,7 @@
 // contributors to the vLLM project).
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/device_take.hpp"
+#include "basalt/core/weight_memory.hpp"
 #include "models/inkling2/dspark.hpp"
 #include "models/inkling2/dspark_internal.hpp"
 #include "models/inkling2/dflash2.hpp"
@@ -77,7 +78,7 @@ void ws_need(const DsparkGeometry& d, size_t& partial, size_t& tickets) {
 DsparkWeights::DsparkWeights() = default;
 
 DsparkWeights::~DsparkWeights() {
-    for (void* p : allocs_) cudaFree(p);
+    for (void* p : allocs_) core::free_weights(p);
     for (void* p : pinned_) cudaFreeHost(p);
 }
 
@@ -97,7 +98,7 @@ void* DsparkWeights::mapped(size_t bytes, bool& ok) {
 }
 
 void* DsparkWeights::dev(size_t bytes, bool& ok) {
-    void* const p = core::device_take(allocs_, bytes, ok);
+    void* const p = core::device_take(allocs_, bytes, ok, core::alloc_weights);
     if (p) bytes_ += bytes;
     return p;
 }
@@ -298,7 +299,7 @@ model::Result DsparkWeights::finish(const void* head_q8, const uint16_t* emb, co
                 if (cudaStreamSynchronize(s) != cudaSuccess) throw std::runtime_error("rounding its products failed");
                 *m[i].w = fp4;
                 if (auto it = std::find(allocs_.begin(), allocs_.end(), old_w); it != allocs_.end()) allocs_.erase(it);
-                cudaFree(old_w);
+                core::free_weights(old_w);
                 bytes_ -= q8_b;
                 reclaimed += q8_b > fp4_b ? (uint64_t) (q8_b - fp4_b) : 0;
             }
@@ -315,7 +316,7 @@ model::Result DsparkWeights::finish(const void* head_q8, const uint16_t* emb, co
     auto free_once = [&](void* ptr, uint64_t sz) {
         if (!ptr) return;
         if (auto it = std::find(allocs_.begin(), allocs_.end(), ptr); it != allocs_.end()) allocs_.erase(it);
-        cudaFree(ptr);
+        core::free_weights(ptr);
         bytes_ -= sz;
     };
     free_once(rnn_w, (uint64_t) kDsRnn * (2 * kDsRank + 2 * kE) * 2);
@@ -376,8 +377,11 @@ const DsparkWeights::SharedScratch* DsparkWeights::ensure_shared_scratch(int64_t
     SharedScratch next = s;
     bool ok = true;
     auto alloc_z = [&](size_t bytes) -> void* {
-        void* p = self->dev(bytes, ok);
-        if (p) cudaMemset(p, 0, std::max<size_t>(bytes, 16));
+        void* p = core::device_take(self->allocs_, bytes, ok);
+        if (p) {
+            self->bytes_ += bytes;
+            cudaMemset(p, 0, std::max<size_t>(bytes, 16));
+        }
         return p;
     };
     auto f = [&](size_t count) { return (float*) alloc_z(count * 4); };

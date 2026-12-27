@@ -163,7 +163,7 @@ struct DsparkDrafter::Impl {
     explicit Impl(const DsModel& m) : main(m) {}
     // dspark_load.cpp
     ~Impl();
-    bool alloc(void** p, size_t bytes);
+    bool alloc(void** p, size_t bytes, bool weight = false);
     template <class T>
     bool buf(T*& p, size_t count) {
         return alloc((void**) &p, count * sizeof(T));

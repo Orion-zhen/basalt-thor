@@ -18,6 +18,7 @@
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/tier_policy.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/core/weight_memory.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
@@ -191,7 +192,7 @@ Mistral5Model::~Mistral5Model() {
             });
             tp_worker_->stop();
         }
-        for (void* p : dev_[0]) cudaFree(p);
+        for (void* p : dev_[0]) core::free_weights(p);
         if (dctx_row_host_) cudaFreeHost(dctx_row_host_);
         if (dctx_host_) cudaFreeHost(dctx_host_);
         if (embd_host_) cudaFreeHost(embd_host_);
@@ -209,7 +210,7 @@ Mistral5Model::~Mistral5Model() {
     tier_.reset();
     if (tier_rows_) cudaFreeHost(tier_rows_);
     if (dctx_host_) cudaFreeHost(dctx_host_);
-    for (void* p : dev_[0]) cudaFree(p);
+    for (void* p : dev_[0]) core::free_weights(p);
     if (embd_host_) cudaFreeHost(embd_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
 }
@@ -317,7 +318,7 @@ void Mistral5Model::draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, vo
 void* Mistral5Model::device_buf(uint64_t bytes, int rank) {
     void* p = nullptr;
     if (rank == 0) {
-        if (cudaMalloc(&p, bytes) != cudaSuccess) {
+        if (core::alloc_weights(&p, bytes) != cudaSuccess) {
             cudaGetLastError();
             return nullptr;
         }

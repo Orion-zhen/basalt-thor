@@ -4,9 +4,11 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/weight_memory.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include <cuda_runtime.h>
+#include <memory>
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/dmtp.hpp"
 
@@ -100,13 +102,13 @@ int weights(Context& context) {
         basalt::log::warn("basalt generate", "the model's size not computed: %s", err.c_str());
     }
     void* arena = nullptr;
-    if (const cudaError_t ce = cudaMalloc(&arena, pool_bytes); ce != cudaSuccess) {
+    if (const cudaError_t ce = core::alloc_weights(&arena, pool_bytes); ce != cudaSuccess) {
         // the arena is the first large allocation and its size does not depend on the context, so what is
         // missing is held by something else: say how much was free
         cudaGetLastError();
         size_t free_b = 0, total_b = 0;
         basalt::core::gpu_mem_info(&free_b, &total_b);
-        basalt::log::error("basalt generate", "cudaMalloc(%llu) for the weight arena failed (%s): %llu MiB of %llu "
+        basalt::log::error("basalt generate", "allocating %llu B for the weight arena failed (%s): %llu MiB of %llu "
                              "MiB VRAM free on this GPU. The arena is allocated first, before the KV and expert "
                              "caches: another program (or an engine that is still exiting) holds the rest - "
                              "nvidia-smi / rocm-smi lists them",
@@ -114,6 +116,8 @@ int weights(Context& context) {
                      (unsigned long long) (total_b >> 20));
         return 1;
     }
+    using WeightOwner = std::unique_ptr<void, decltype(&core::free_weights)>;
+    WeightOwner arena_owner(arena, core::free_weights), i8_owner(nullptr, core::free_weights);
     auto load_t0 = std::chrono::steady_clock::now();
     auto load_s = [&] {
         const auto t = std::chrono::steady_clock::now();
@@ -126,8 +130,17 @@ int weights(Context& context) {
         return fatal_start_error(err);
     }
     // the 2048-wide shape's hyper-connection down and up matrices: the pack's FP8 copies, their only form
-    if (basalt::core::hc_fp8_loaded() && !basalt::core::hc_fp8_place(wt, 0, i8_hi, nullptr, *context.reads, err))
-        return fatal_start_error(err);
+    WeightOwner hc_owner(nullptr, core::free_weights);
+    if (core::hc_fp8_loaded()) {
+        const uint64_t bytes = core::hc_fp8_bytes(0, i8_hi);
+        void* block = nullptr;
+        if (bytes > 0 && core::alloc_weights(&block, bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return fatal_start_error("hc_fp8: no room for " + std::to_string(bytes >> 20) + " MiB of FP8 hyper-connection matrices");
+        }
+        hc_owner.reset(block);
+        if (!core::hc_fp8_place(wt, 0, i8_hi, (uint8_t*) block, *context.reads, err)) return fatal_start_error(err);
+    }
     // every tensor's shape and engine form against what the kernels read (skipped rows keep their metadata)
     if (!basalt::core::check_all(wt, g, err)) {
         return fatal_start_error(o.model + ": " + err);
@@ -172,10 +185,11 @@ int weights(Context& context) {
     if (!dense_i8.empty() && !tp_on) {
         const uint64_t bytes = dense_i8.bytes(0, i8_hi, true);
         void* block = nullptr;
-        if (bytes > 0 && cudaMalloc(&block, bytes) != cudaSuccess) {
+        if (bytes > 0 && core::alloc_weights(&block, bytes) != cudaSuccess) {
             basalt::log::error("basalt generate", "dense_i8: no room for %.0f MiB of int8 projections", (double) bytes / 1048576.0);
             return 1;
         }
+        i8_owner.reset(block);
         // the int8-row matrices' shared activation scratch (WeightRef::native_q8_1), as wide as the widest input
         void* i8_q8_1 = nullptr;
         if (cudaMalloc(&i8_q8_1, basalt::kernels::native_q8_1_bytes(8192)) != cudaSuccess) {
@@ -375,7 +389,6 @@ int weights(Context& context) {
     context.model_bytes = &model_bytes;
     context.expert_total_bytes = &expert_total_bytes;
     context.cuda0_fixed_bytes = &cuda0_fixed_bytes;
-    context.arena = &arena;
     context.wt = &wt;
     context.d_mrope = &d_mrope;
     context.mrope_host = &mrope_host;

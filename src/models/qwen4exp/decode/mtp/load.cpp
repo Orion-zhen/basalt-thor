@@ -1,6 +1,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/core/weight_memory.hpp"
 #include "common.hpp"
 #include "basalt/models/qwen4exp/decode/mtp_scratch.hpp"
 
@@ -174,7 +175,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
             basalt::log::info("basalt hc8", "the draft layer's hyper-connection matrices as 8-bit copies only (%.1f MiB "
                                  "of bf16 left out)", (double) staged / 1048576.0);
         }
-        const cudaError_t alloc = cudaMalloc((void**) &dense_, dense_size);
+        const cudaError_t alloc = alloc_weights((void**) &dense_, dense_size);
         if (alloc != cudaSuccess) {
             size_t free_bytes = 0, total_bytes = 0;
             const cudaError_t info = basalt::core::gpu_mem_info(&free_bytes, &total_bytes);
@@ -214,7 +215,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
             err = "mtp: " + files.experts.path + " is missing or shorter than the draft layer's experts";
             return false;
         }
-        if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the draft layer's experts do not fit in VRAM"; return false; }
+        if (alloc_weights((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the draft layer's experts do not fit in VRAM"; return false; }
         LoadItem it;
         it.file = plan.file(files.experts.path);
         it.off = files.experts.offset;

@@ -7,6 +7,7 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/weight_memory.hpp"
 #include "basalt/core/mapped_table.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/start_refusal.hpp"
@@ -396,7 +397,7 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
         vproxy_[0] = static_cast<uint8_t*>(device_buf(vb0, 0));
         vproxy_[1] = static_cast<uint8_t*>(device_buf(vb1, 1));
         if (!vproxy_[0] || !vproxy_[1]) {
-            if (vproxy_[0] && !dev_[0].empty() && dev_[0].back() == vproxy_[0]) { cudaFree(vproxy_[0]); dev_[0].pop_back(); }
+            if (vproxy_[0] && !dev_[0].empty() && dev_[0].back() == vproxy_[0]) { core::free_weights(vproxy_[0]); dev_[0].pop_back(); }
             if (vproxy_[1] && !dev_[1].empty() && dev_[1].back() == vproxy_[1]) {
                 tp_worker_->run([p = vproxy_[1]] { cudaFree(p); }); dev_[1].pop_back();
             }

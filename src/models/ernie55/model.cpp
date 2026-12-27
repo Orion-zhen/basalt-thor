@@ -7,6 +7,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/weight_memory.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -74,7 +75,7 @@ ErnieModel::~ErnieModel() {
     for (auto& [name, t] : dev_) {
         if (!t.ptr) continue;
         core::OnDevice here(t.device);   // the tensor was placed on the card of its layer
-        cudaFree(t.ptr);
+        core::free_weights(t.ptr);
     }
     for (size_t c = 0; c < shared_tier_.size(); ++c) {
         core::OnDevice here(card_device((int) c));   // a card's tier backs its slots on its own device
@@ -468,10 +469,11 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
         core::OnDevice here(d.device);
         const uint64_t past =
             !t.shape.empty() && prefill::mmq::supported(d.type) ? prefill::mmq::read_past_bytes(d.type, (int64_t) t.shape[0]) : 0;
-        if (cudaMalloc(&d.ptr, d.bytes + past) != cudaSuccess) {
+        if (core::alloc_weights(&d.ptr, d.bytes + past) != cudaSuccess) {
             return {model::Status::Error, "ernie55: out of device memory loading " + name};
         }
         if (past > 0 && cudaMemset((uint8_t*) d.ptr + d.bytes, 0, past) != cudaSuccess) {
+            core::free_weights(d.ptr);
             return {model::Status::Error, "ernie55: failed to zero read-past tail of " + name};
         }
         core::LoadItem it;

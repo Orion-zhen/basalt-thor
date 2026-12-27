@@ -5,6 +5,7 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/core/weight_memory.hpp"
 
 namespace basalt::models::qwen35 {
 
@@ -107,14 +108,14 @@ Loaded::~Loaded() {
     model_.reset();
     for (Block& b : blocks_) {
         const core::OnDevice on(b.dev);
-        cudaFree(b.base);
+        core::free_weights(b.base);
     }
     if (embd_) cudaFreeHost(embd_);
     if (embd_dev_) {
         const core::OnDevice on(embd_dev_id_);
-        cudaFree(embd_dev_);
+        core::free_weights(embd_dev_);
     }
-    if (experts_dev_) cudaFree(experts_dev_);
+    if (experts_dev_) core::free_weights(experts_dev_);
 }
 
 std::string Loaded::gpu_report(int card) const {
@@ -221,7 +222,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
         const core::OnDevice on(main_dev);
         auto alloc_embd = [&](uint64_t b) -> void* {
             void* p = nullptr;
-            if (cudaMalloc(&p, b) != cudaSuccess) return nullptr;
+            if (core::alloc_weights(&p, b) != cudaSuccess) return nullptr;
             embd_dev_ = p;
             return p;
         };
@@ -586,7 +587,7 @@ bool Loaded::plan_experts(const std::string& path, const dense::Geometry& g, boo
               std::to_string((unsigned long long) main_bytes) + " (" + std::to_string((unsigned long long) layer_bytes_) + ")";
         return false;
     }
-    if (cudaMalloc((void**) &experts_dev_, main_bytes + mtp_bytes) != cudaSuccess) {
+    if (core::alloc_weights((void**) &experts_dev_, main_bytes + mtp_bytes) != cudaSuccess) {
         (void) cudaGetLastError();
         err = "qwen35moe: out of device memory for " + std::to_string((unsigned long long) ((main_bytes + mtp_bytes) >> 20)) +
               " MiB of experts";
@@ -710,7 +711,7 @@ size_t Loaded::reserve_block(const GgufFile& gg, const dense::Options& o, int lo
     cudaGetDevice(&dev);
     Block b;
     b.dev = dev;
-    if (cudaMalloc((void**) &b.base, bytes) != cudaSuccess) {
+    if (core::alloc_weights((void**) &b.base, bytes) != cudaSuccess) {
         (void) cudaGetLastError();
         err = "qwen35: out of device memory for " + std::to_string((unsigned long long) (bytes >> 20)) + " MiB of weights on CUDA" +
               std::to_string(dev);

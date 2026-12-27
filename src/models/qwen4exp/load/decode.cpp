@@ -8,7 +8,6 @@ int decode(Context& context) {
     auto& o = *context.o;
     auto& err = *context.err;
     auto& g = *context.g;
-    auto& arena = *context.arena;
     auto& wt = *context.wt;
     auto& ss = *context.ss;
     auto& sbuf = *context.sbuf;
@@ -422,7 +421,6 @@ int decode(Context& context) {
     cudaFree(d_emb);
     cudaFree(d_parts);
     cudaFree(sbuf);
-    cudaFree(arena);
     return 0;
 }
 

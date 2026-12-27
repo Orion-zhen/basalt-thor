@@ -4,6 +4,7 @@
 
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/device_take.hpp"
+#include "basalt/core/weight_memory.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -70,12 +71,12 @@ void ws_need(const Dflash2Geometry& d, size_t& partial, size_t& tickets) {
 // ---- weights ----------------------------------------------------------------------------------------------------------
 
 Dflash2Weights::~Dflash2Weights() {
-    for (void* p : allocs_) cudaFree(p);
+    for (void* p : allocs_) core::free_weights(p);
     for (void* p : host_allocs_) cudaFreeHost(p);
 }
 
 void* Dflash2Weights::dev(size_t bytes, bool& ok) {
-    void* const p = core::device_take(allocs_, bytes, ok);
+    void* const p = core::device_take(allocs_, bytes, ok, core::alloc_weights);
     if (p) bytes_ += bytes;
     return p;
 }
@@ -362,7 +363,7 @@ model::Result Dflash2Weights::finish(const void* head_q8, const uint16_t* emb, c
                 bk::nvfp4p::from_q8(tmp, (int64_t) m.rows, (int64_t) m.K, planes, L.fp4_scale + m.sc_idx, s);
                 check(cudaStreamSynchronize(s), "converting DFlash 2 planes failed");
                 allocs_.erase(std::find(allocs_.begin(), allocs_.end(), *m.w));
-                cudaFree(*m.w);
+                core::free_weights(*m.w);
                 bytes_ -= q8_b;
                 *m.w = planes;
                 freed += q8_b - fp4_b;
@@ -396,8 +397,11 @@ const Dflash2Weights::SharedScratch* Dflash2Weights::ensure_shared_scratch(std::
     const size_t CR_solo = std::max<size_t>(R, kSoloCommitMax);
     bool ok = true;
     auto alloc_z = [&](size_t bytes) -> void* {
-        void* p = self->dev(bytes, ok);
-        if (p) cudaMemset(p, 0, std::max<size_t>(bytes, 16));
+        void* p = core::device_take(self->allocs_, bytes, ok);
+        if (p) {
+            self->bytes_ += bytes;
+            cudaMemset(p, 0, std::max<size_t>(bytes, 16));
+        }
         return p;
     };
     auto f = [&](size_t n) { return (float*) alloc_z(n * 4); };

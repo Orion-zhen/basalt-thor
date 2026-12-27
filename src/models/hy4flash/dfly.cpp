@@ -1,6 +1,7 @@
 // src/models/hy4flash/dfly.cpp - the DFly2 drafter on the device: weights, the tap, and the block pass (dfly.hpp).
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/weight_memory.hpp"
 #include "models/hy4flash/dfly.hpp"
 
 #include "basalt/kernels/bf16_gemv.hpp"
@@ -32,7 +33,7 @@ namespace bk = basalt::kernels;
 DflyWeights::~DflyWeights() {
     const core::OnDevice on(device_);
     for (auto& [name, p] : slots_)
-        if (p) cudaFree(p);
+        if (p) core::free_weights(p);
     if (head_screen) cudaFree(head_screen);
 }
 
@@ -56,7 +57,7 @@ bool DflyWeights::allocate(const DflyDims& d, std::string& err) {
         }
         const uint64_t b = s.bytes();
         void* p = nullptr;
-        if (cudaMalloc(&p, b) != cudaSuccess) {
+        if (core::alloc_weights(&p, b) != cudaSuccess) {
             err = "out of device memory for the drafter's " + s.name;
             return false;
         }

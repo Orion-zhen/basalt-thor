@@ -1,7 +1,9 @@
 // src/models/qwen4exp/decode/dflash2_load.cpp - the DFlash2 drafter's config, byte plan, selector codebooks and load.
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 
+#include "basalt/core/device_take.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/weight_memory.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
@@ -171,8 +173,8 @@ bool Dflash2Drafter::release_selector_pins() {
     if (!pred_host_ || !succ_host_) return false;
     const size_t bytes = (size_t) sel_rows_ * c_.rank * sizeof(uint16_t);
     bool ok = true;
-    auto* tables = static_cast<uint16_t*>(dev(2 * bytes, ok));
-    if (!tables) return false;
+    auto* tables = static_cast<uint16_t*>(device_take(allocs_, 2 * bytes, ok, alloc_weights));
+    if (!tables) { (void) cudaGetLastError(); return false; }
     auto* next = tables + bytes / sizeof(uint16_t);
     if (cudaMemcpy(tables, pred_host_, bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
         cudaMemcpy(next, succ_host_, bytes, cudaMemcpyHostToDevice) != cudaSuccess) return false;
@@ -285,7 +287,8 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         return false;
     };
     {   // the section's bytes to the device, less the cut codebooks
-        w_ = (uint8_t*) dev(section.bytes - (shortlist ? 2 * table_bytes : 0), ok);
+        w_ = (uint8_t*) device_take(allocs_, section.bytes - (shortlist ? 2 * table_bytes : 0), ok, alloc_weights);
+        if (!w_) (void) cudaGetLastError();
         const uint64_t from[3] = {0, cut[0] + table_bytes, cut[1] + table_bytes};
         const uint64_t to[3] = {cut[0], cut[1], section.bytes};
         for (int k = 0; ok && k < (shortlist ? 3 : 1); ++k) {

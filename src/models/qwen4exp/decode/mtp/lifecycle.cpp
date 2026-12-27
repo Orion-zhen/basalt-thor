@@ -1,5 +1,6 @@
 // src/models/qwen4exp/decode/mtp/lifecycle.cpp - see include/basalt/models/qwen4exp/decode/mtp.hpp.
 #include "common.hpp"
+#include "basalt/core/weight_memory.hpp"
 
 namespace basalt::core {
 
@@ -60,14 +61,14 @@ MtpDrafter::~MtpDrafter() {
     if (ev_pfj_) cudaEventDestroy(ev_pfj_);
     if (ev_fork_) cudaEventDestroy(ev_fork_);
     if (ev_join_) cudaEventDestroy(ev_join_);
-    if (dense_) cudaFree(dense_);
-    if (experts_) cudaFree(experts_);
+    if (dense_) free_weights(dense_);
+    if (experts_) free_weights(experts_);
     qsa_state_release(st_);
     if (state_arena_) cudaFree(state_arena_);
     if (arena_) cudaFree(arena_);
     if (head_logits_) cudaFree(head_logits_);
-    if (dhead_) cudaFree(dhead_);
-    if (q4_) cudaFree(q4_);
+    if (dhead_) free_weights(dhead_);
+    if (q4_) free_weights(q4_);
     if (screen_) cudaFree(screen_);
     if (screen_scr_) cudaFree(screen_scr_);
     if (dvocab_) cudaFree(dvocab_);
