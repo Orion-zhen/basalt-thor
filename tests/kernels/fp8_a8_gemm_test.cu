@@ -285,14 +285,17 @@ int main(int argc, char** argv) {
     };
 
     const std::vector<float> full = run(TMAX);
+    const auto launch_warp = [&](cudaStream_t stream) {
+        const ft::Fp8A8Operands p{dx, dxs, dw, reinterpret_cast<const __nv_bfloat16*>(dws), ROWS, K, TMAX};
+        using Schedule = ft::Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 2>;
+        ft::launch_fp8_a8_tma_mma<Schedule>(p, F32Out{dy, ROWS}, ft::LinearIdentityEpilogue{}, stream);
+    };
 #if BASALT_CUDA_CC == 110
     // tcgen05 and warp MMA differ in partial-sum rounding. Check both against the same CPU product,
     // then require bitwise stability within each family, including under concurrent copy traffic.
-    bk::fp8_a8_gemm_bf16(g, reinterpret_cast<uint16_t*>(dy), nullptr);
-    std::vector<uint16_t> bits((size_t) TMAX * ROWS);
-    ck(cudaMemcpy(bits.data(), dy, bits.size() * 2, cudaMemcpyDeviceToHost), "warp MMA reference");
-    std::vector<float> warp(bits.size());
-    std::transform(bits.begin(), bits.end(), warp.begin(), bf16f);
+    launch_warp(nullptr);
+    std::vector<float> warp((size_t) TMAX * ROWS);
+    ck(cudaMemcpy(warp.data(), dy, warp.size() * sizeof(float), cudaMemcpyDeviceToHost), "warp MMA reference");
 #else
     const auto& warp = full;
 #endif
@@ -345,7 +348,6 @@ int main(int argc, char** argv) {
         const size_t n = (size_t) TMAX * ROWS;
         std::vector<float> out(n);
         g.tokens = TMAX;
-        const ft::Fp8A8Operands p{dx, dxs, dw, reinterpret_cast<const __nv_bfloat16*>(dws), ROWS, K, TMAX};
         const auto repeat = [&](const char* name, const std::vector<float>& quiet, auto call) {
             int differ = 0;
             size_t first = n;
@@ -372,10 +374,7 @@ int main(int argc, char** argv) {
                             stress, TMAX);
         };
         repeat("fp8_a8_gemm_f32", full, [&] { bk::fp8_a8_gemm_f32(g, dy, s1); });
-        repeat("64x128 2x4 two CTAs a SM", warp, [&] {
-            ft::launch_fp8_a8_tma_mma<ft::Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 2>>(p, F32Out{dy, ROWS},
-                                                                                       ft::LinearIdentityEpilogue{}, s1);
-        });
+        repeat("64x128 2x4 two CTAs a SM", warp, [&] { launch_warp(s1); });
         cudaFree(d1);
         cudaFree(d2);
         cudaFreeHost(host);

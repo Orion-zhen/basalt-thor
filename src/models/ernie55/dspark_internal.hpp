@@ -16,6 +16,7 @@
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/ernie55/kernels.hpp"
+#include "basalt/platform/clock.hpp"
 #include "models/ernie55/model.hpp"
 
 #include <cublas_v2.h>
@@ -23,7 +24,6 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cmath>
 #include <map>
 #include <string_view>

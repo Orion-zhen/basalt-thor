@@ -1,4 +1,5 @@
 // src/models/mistral5/kernels/bench_mma_peak.cu - throughput probe of the block-scaled W4A8 MMA.
+#include "basalt/throw.hpp"
 #include "bench_mma_peak.hpp"
 #if BASALT_CUDA_CC == 110
 #include "basalt/kernels/tcgen05.cuh"
@@ -7,8 +8,6 @@
 #include <cuda_runtime.h>
 
 #include <cstdio>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::mistral5::mma_peak_detail {
 namespace {
@@ -87,33 +86,33 @@ __global__ void __launch_bounds__(kThreads) mma_peak_kernel(float* __restrict__ 
 
 void run_mma_peak_bench() {
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) throw std::runtime_error("cudaGetDevice failed");
+    if (cudaGetDevice(&dev) != cudaSuccess) basalt::throw_runtime("cudaGetDevice failed");
     cudaDeviceProp prop{};
-    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) throw std::runtime_error("cudaGetDeviceProperties failed");
+    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) basalt::throw_runtime("cudaGetDeviceProperties failed");
     const int max_blocks = prop.multiProcessorCount * 8;
     float* d_out = nullptr;
     if (cudaMalloc(&d_out, (size_t) max_blocks * kThreads * sizeof(float)) != cudaSuccess)
-        throw std::runtime_error("cudaMalloc failed");
+        basalt::throw_runtime("cudaMalloc failed");
     const int reps = 64;
     cudaEvent_t e0 = nullptr, e1 = nullptr;
     if (cudaEventCreate(&e0) != cudaSuccess || cudaEventCreate(&e1) != cudaSuccess)
-        throw std::runtime_error("cudaEventCreate failed");
+        basalt::throw_runtime("cudaEventCreate failed");
     for (int per_sm : {1, 2, 4, 8}) {
         const int blocks = prop.multiProcessorCount * per_sm;
         for (int i = 0; i < 3; ++i) mma_peak_kernel<<<blocks, kThreads>>>(d_out, kIters);
-        if (cudaDeviceSynchronize() != cudaSuccess) throw std::runtime_error("mma peak warmup failed");
+        if (cudaDeviceSynchronize() != cudaSuccess) basalt::throw_runtime("mma peak warmup failed");
 #if BASALT_CUDA_CC == 110
         float sample;
         if (cudaMemcpy(&sample, d_out, sizeof(sample), cudaMemcpyDeviceToHost) != cudaSuccess ||
             sample != 32.f * (1 + 2 + 2 + 4) * kIters)
-            throw std::runtime_error("mma peak tcgen05 W4A8 result mismatch");
+            basalt::throw_runtime("mma peak tcgen05 W4A8 result mismatch");
 #endif
-        if (cudaEventRecord(e0) != cudaSuccess) throw std::runtime_error("cudaEventRecord failed");
+        if (cudaEventRecord(e0) != cudaSuccess) basalt::throw_runtime("cudaEventRecord failed");
         for (int i = 0; i < reps; ++i) mma_peak_kernel<<<blocks, kThreads>>>(d_out, kIters);
-        if (cudaEventRecord(e1) != cudaSuccess) throw std::runtime_error("cudaEventRecord failed");
-        if (cudaEventSynchronize(e1) != cudaSuccess) throw std::runtime_error("mma peak synchronize failed");
+        if (cudaEventRecord(e1) != cudaSuccess) basalt::throw_runtime("cudaEventRecord failed");
+        if (cudaEventSynchronize(e1) != cudaSuccess) basalt::throw_runtime("mma peak synchronize failed");
         float ms = 0.f;
-        if (cudaEventElapsedTime(&ms, e0, e1) != cudaSuccess) throw std::runtime_error("cudaEventElapsedTime failed");
+        if (cudaEventElapsedTime(&ms, e0, e1) != cudaSuccess) basalt::throw_runtime("cudaEventElapsedTime failed");
         const double mma_ops = (double) blocks * kMmaPerIter * kIters * reps;
         const double tflops = mma_ops * kFlopPerMma / ((double) ms * 1e-3) / 1e12;
 #if BASALT_CUDA_CC == 110

@@ -6,13 +6,13 @@
 
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/fp8_tma/common.cuh"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <atomic>
 #include <cstdint>
-#include <stdexcept>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -711,7 +711,7 @@ inline void optin_tc_smem(K kernel) {
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return;
     if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              (int) sizeof(AttnTcSmem<MAX_H>)) != cudaSuccess)
-        throw std::runtime_error("mistral5 sdsa_attend_rows: smem opt-in failed");
+        basalt::throw_runtime("mistral5 sdsa_attend_rows: smem opt-in failed");
 }
 
 template <KvFmt F, int MAX_H>

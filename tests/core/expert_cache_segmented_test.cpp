@@ -7,11 +7,11 @@
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda.h>
 #include <cuda_runtime.h>
 
-#include <chrono>
 #include <cstdio>
 #include <string>
 #include <thread>
