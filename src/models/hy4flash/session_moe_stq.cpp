@@ -1,5 +1,8 @@
 // src/models/hy4flash/session_moe_stq.cpp - Session STQ/EXL3 prompt MoE: Phase 1 grouped v8, Phase 2 staged fused/dequant, and parallel StqPeerPrefill.
 #include "models/hy4flash/session_internal.hpp"
+#if BASALT_CUDA_CC == 110
+#include "basalt/kernels/stq_expert_prompt.hpp"
+#endif
 
 namespace basalt::models::hy4flash {
 
@@ -84,6 +87,14 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
             }
             if (!ae.src.dev) main_bytes += (double) ae.ebytes;   // the card's link reads them from the pack
         }
+#if BASALT_CUDA_CC == 110
+        // Group short PAIR1 tails with their resident neighbours instead of replaying
+        // the compressed weights for every eight rows in a long prompt.
+        if (!sp && R >= 128 && ae.src.dev && kernels::cpu::stq_pair_supported(ae.Lb.gu_type)) {
+            other.push_back(ae);
+            continue;
+        }
+#endif
         if (ae.src.dev && ne <= kStqFusedRows && stq_v8_max_rows_ >= kStqFusedRows)
             res_small.push_back(ae);
         else
@@ -417,6 +428,18 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
             const void* blob_dev = nullptr;
             Stage* staged = nullptr;
             if (ae.src.dev) {
+#if BASALT_CUDA_CC == 110
+                if (R >= 128 && !ln.solo) {
+                    const size_t run = kernels::stq_prompt_run(L, F, &ae, ln.end - i,
+                        [](const ActiveExp& a) -> const auto& { return a.Lb; }, BT.tok + local_off, xlat_,
+                        gu_, gu_bytes_, pair_rows_ + epos * L, st, limit);
+                    if (run) {
+                        n_stage_dev_ += run;
+                        i += run;
+                        continue;
+                    }
+                }
+#endif
                 blob_dev = ae.src.dev;
                 ++n_stage_dev_;
             } else {

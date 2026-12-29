@@ -4,6 +4,9 @@
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
+#if BASALT_CUDA_CC == 110
+#include "basalt/kernels/stq_expert_prompt.hpp"
+#endif
 #include "exl3_reference.hpp"
 
 #include <cuda_runtime.h>
@@ -210,6 +213,52 @@ int run_case(const CaseSpec& cs, uint32_t seed, cudaStream_t s) {
     std::printf("%-36s (%4dx%-4d, %2d grp, %3d ent): %s\n", cs.name, cs.h, cs.ff, ng, ne,
                 ok_v8 ? "BIT-EXACT ok" : "DIFFER FAIL");
 
+    bool ok_prompt = true;
+#if BASALT_CUDA_CC == 110
+    struct Planned {
+        struct { const void* dev; } src;
+        int pos, ne, gu_type, d_type;
+    };
+    std::vector<Planned> groups;
+    for (int g = 0; g < ng; ++g) {
+        if (cs.counts[g]) groups.push_back({{blobs[g]}, start[g], cs.counts[g], gu_t[g], d_t[g]});
+    }
+    // A resident entry after a gap in the token map must start a separate run.
+    groups.push_back({{blobs[0]}, ne + 1, 1, gu_t[0], d_t[0]});
+    auto prompt = [&](size_t bytes, std::vector<float>& y) {
+        CK(cudaMemsetAsync(d_v8, 0xff, y.size() * 4, s));
+        const size_t used = k::stq_prompt_run(cs.h, cs.ff, groups.data(), groups.size(),
+            [](const Planned& g) -> const auto& { return g; }, d_tok, d_x, d_scr, bytes, d_v8, s, kLim);
+        if (used != groups.size() - 1) return false;
+        CK(cudaMemcpyAsync(y.data(), d_v8, y.size() * 4, cudaMemcpyDeviceToHost, s));
+        CK(cudaStreamSynchronize(s));
+        return true;
+    };
+    std::vector<float> sliced(href.size());
+    const size_t per_row = std::max(2 * cs.h, cs.ff) * 2 + cs.ff * 8 + 12;
+    ok_prompt = !prompt(per_row - 1, sliced) && prompt(k::exl3_expert_scratch_bytes(ne, cs.h, cs.ff), hv8) &&
+                prompt(7 * per_row, sliced) && !std::memcmp(hv8.data(), sliced.data(), hv8.size() * 4);
+    // Compare against split FP16 for inputs in the FP16 prompt path's range. At 1e18 and 1e24
+    // even a single rounded sign can reverse a saturated SwiGLU. Check finiteness and exact
+    // slicing there too, but report those rows separately from the in-range error.
+    double err2[2]{}, norm2[2]{};
+    for (int r = 0; r < ne; ++r) {
+        const float* x = hx.data() + (size_t) tok[r] * cs.h;
+        const bool overflow = std::any_of(x, x + cs.h, [](float a) { return std::abs(a) > 65504.f; });
+        for (int j = 0; j < cs.h; ++j) {
+            const size_t i = (size_t) r * cs.h + j;
+            ok_prompt &= std::isfinite(hv8[i]);
+            const double delta = (double) hv8[i] - href[i];
+            err2[overflow] += delta * delta;
+            norm2[overflow] += (double) href[i] * href[i];
+        }
+    }
+    const double rel = std::sqrt(err2[0] / norm2[0]);
+    ok_prompt = ok_prompt && rel <= 0.001;
+    std::printf("%-36s (prompt, relative L2 %.6g, sliced): %s\n", cs.name, rel, ok_prompt ? "ok" : "FAIL");
+    if (norm2[1]) std::printf("  outside FP16 range: relative L2 %.6g\n", std::sqrt(err2[1] / norm2[1]));
+#endif
+
     bool ok_dev = true;
     if (cs.check_v8_dev) {
         std::vector<k::Exl3ExpertDesc> h_descs((size_t) ng);
@@ -247,7 +296,7 @@ int run_case(const CaseSpec& cs, uint32_t seed, cudaStream_t s) {
     cudaFree(d_x); cudaFree(d_ref); cudaFree(d_v8); cudaFree(d_scr); cudaFree(d_ptr);
     cudaFree(d_st); cudaFree(d_ng); cudaFree(d_dst); cudaFree(d_tok);
     cudaFree(d_vo); cudaFree(d_do); cudaFree(d_gui); cudaFree(d_di);
-    return (ok_v8 && ok_dev) ? 0 : 1;
+    return (ok_v8 && ok_dev && ok_prompt) ? 0 : 1;
 }
 
 // Verifies 5120x2304 (NWARP=4 GU, NWARP=8 Down) against double-precision CPU reference AND bit-exact invariance
@@ -430,6 +479,12 @@ int main() {
          {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 4, 6, 2, 5, 8}, false, true, 2},
         {"mixed W16/W18 band-pair 5120x2304", 5120, 2304, all_25, all_25_rot,
          {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 4, 6, 2, 5, 8, 3, 7, 2, 9, 4, 6, 1, 5, 8}, false, true, 1},
+#if BASALT_CUDA_CC == 110
+        {"W18 4-bit short rows", 1536, 1536, {64}, {64}, {1, 0, 1, 2, 4, 8, 9, 1}, false, true, 2},
+        {"W18 4-bit asymmetric", 5120, 2048, {64}, {64}, {0, 1, 7, 3}, false, true, 2},
+        {"W18 4-bit prompt tail", 1536, 1536, {64}, {64}, {129, 255, 1}, false, false, 2},
+        {"W18 4-bit wide tiles", 512, 1024, {64}, {64}, {512, 255, 773}, false, false, 2},
+#endif
     };
 
     int failures = 0;

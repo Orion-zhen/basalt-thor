@@ -1,5 +1,8 @@
 // src/models/deepseek41/prefill_ffn_stq.cpp - PrefillFfnImpl routed_stq, the STQ/EXL3 routed path.
 #include "models/deepseek41/prefill_ffn_internal.hpp"
+#if BASALT_CUDA_CC == 110
+#include "basalt/kernels/stq_expert_prompt.hpp"
+#endif
 
 namespace basalt::models::deepseek41 {
 
@@ -464,6 +467,15 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         const void* blob_dev = nullptr;
         Stage* staged = nullptr;
         if (src.dev) {
+#if BASALT_CUDA_CC == 110
+            const size_t run = kernels::stq_prompt_run(n, ff, &ae, other.size() - i,
+                [](const ActiveExp& a) -> const auto& { return a.L; }, tok_all_ + pos, x, gu_, gu_bytes_,
+                rows_ + pos * n, st, limit);
+            if (run) {
+                i += run - 1;
+                continue;
+            }
+#endif
             blob_dev = src.dev;
         } else {
             if (!retained.empty() && retained[e] && !ae.file_blob) {

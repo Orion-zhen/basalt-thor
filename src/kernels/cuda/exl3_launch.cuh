@@ -3,6 +3,9 @@
 #pragma once
 
 #include "exl3_band_pair.cuh"
+#if BASALT_CUDA_CC == 110
+#include "exl3_sm110.cuh"
+#endif
 #include "exl3_mul1_band_pair.cuh"
 #include "exl3_dequant.cuh"
 #include "exl3_rows.cuh"
@@ -108,6 +111,14 @@ void dispatch_pair_v8(const PairV8Args& a, bool low_rate, int wspec, bool force_
     // caller's combined mixed-window batch already fills that grid (a small per-window subset must not silently drop
     // to the rows kernel). The rows kernel remains the fallback for genuinely small batches / non-32-multiple shapes.
     const int gy = a.total_groups > 65535 ? 65535 : a.total_groups;
+#if BASALT_CUDA_CC == 110
+    if (a.n_buckets == 1 && a.buckets[0].n == 64 && a.buckets[0].window == 18 &&
+        a.n_in % (4 * kHad) == 0 && a.n_out % 32 == 0 && gy == a.total_groups && a.cap <= 4 * gy) {
+        const auto kernel = a.n_in == 12 * kHad ? stq_rows_4bit<3> : stq_rows_4bit<0>;
+        launch_pdl(kernel, dim3(a.n_out / 32, gy, a.n_mat), dim3(128), 0, s, a);
+        return;
+    }
+#endif
     const bool use_band_pair =
         (a.n_out % 32 == 0) && gy > 0 && (force_band_pair || ((long long) a.n_mat * (a.n_out / 32) * gy >= 512));
     const dim3 grid((unsigned) (a.n_mat * (a.n_out / (use_band_pair ? 32 : 16))), (unsigned) gy);
