@@ -19,6 +19,7 @@
 #include <thread>
 
 #include "basalt/platform/clock.hpp"
+#include "basalt/platform/compiler.hpp"
 #include "basalt/vision/ffmpeg_api.hpp"
 
 namespace basalt::vision {
@@ -367,6 +368,30 @@ Image upright(Image c, const Turn& t) {
     return u;
 }
 
+#if defined(BASALT_ARCH_ARM64)
+// Match PyAV's x86 swscale path: truncate each Q13 product before adding the colour components.
+Image yuv420_rgb(int w, int h, const uint8_t* const data[], const int stride[], const int* matrix, bool full) {
+    const auto chroma = [full](int c) { return ((full ? c * 224 / 255 : c) + 4) >> 3; };
+    const int rv = chroma(matrix[0]), bu = chroma(matrix[1]), gu = chroma(-matrix[2]), gv = chroma(-matrix[3]);
+    const int cy = full ? 8192 : 9539;  // 1 or 255/219 in Q13
+    Image img{w, h, std::vector<uint8_t>((size_t) w * h * 3)};
+    for (int r = 0; r < h; ++r) {
+        const uint8_t* y = data[0] + (ptrdiff_t) r * stride[0];
+        const uint8_t* u = data[1] + (ptrdiff_t) (r / 2) * stride[1];
+        const uint8_t* v = data[2] + (ptrdiff_t) (r / 2) * stride[2];
+        uint8_t* dst = img.rgb.data() + (size_t) r * w * 3;
+        for (int x = 0; x < w; ++x) {
+            const int luma = ((y[x] - (full ? 0 : 16)) * cy) >> 13;
+            const int cb = u[x / 2] - 128, cr = v[x / 2] - 128;
+            dst[3 * x] = (uint8_t) std::clamp(luma + ((cr * rv) >> 13), 0, 255);
+            dst[3 * x + 1] = (uint8_t) std::clamp(luma + ((cb * gu) >> 13) + ((cr * gv) >> 13), 0, 255);
+            dst[3 * x + 2] = (uint8_t) std::clamp(luma + ((cb * bu) >> 13), 0, 255);
+        }
+    }
+    return img;
+}
+#endif
+
 // The sampled frames' conversion: worker threads, each with its own swscale context, take (frame, slot) jobs from a
 // short queue (a few frames in flight bound the memory), convert to RGB with the frame's colour matrix and range as
 // PyAV does, resize to the canvas and write the slot, upright. The first error stops the rest.
@@ -495,6 +520,12 @@ private:
             linesize[0] = w * bytes; linesize[1] = linesize[2] = cw * bytes; linesize[3] = 0;
             pf = ten ? ff::kPixFmtYuv420p10 : ff::kPixFmtYuv420p;
         }
+#if defined(BASALT_ARCH_ARM64)
+        if (pf == ff::kPixFmtYuv420p) {
+            store(j, yuv420_rgb(w, h, data, linesize, F.sws_getCoefficients(j.cs), j.range == ff::kRangeJpeg));
+            return "";
+        }
+#endif
         if (sws == nullptr || w != sw || h != sh || pf != sf) {
             if (sws != nullptr) F.sws_freeContext(sws);
             sws = F.sws_getContext(w, h, pf, w, h, ff::kPixFmtRgb24, ff::kSwsBilinear, nullptr, nullptr, nullptr);
@@ -526,11 +557,15 @@ private:
             for (int r = 1; r < h; ++r)   // row 0 is in place; a row's source and destination can overlap
                 std::memmove(img.rgb.data() + (size_t) r * w * 3, img.rgb.data() + (size_t) r * stride, (size_t) w * 3);
         img.rgb.resize((size_t) w * h * 3);
+        store(j, std::move(img));
+        return "";
+    }
+
+    void store(const Job& j, Image img) {
         const Turn t = j.turn;
         if (O.resize) img = O.resize(upright(std::move(img), t), V.canvas);
         else img = upright(video_frame_to_canvas(img, t.transpose ? Size{V.canvas.h, V.canvas.w} : V.canvas), t);
         std::memcpy(&V.frames[j.slot * img.rgb.size()], img.rgb.data(), img.rgb.size());
-        return "";
     }
 
     const Ffmpeg& F;

@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 
 
 #include <climits>
@@ -203,8 +204,8 @@ cublasHandle_t g_prepared[16] = {};
 
 // A token's output must not depend on how many rows share its launch (#132).  cuBLAS picks the kernel, its tiles and
 // its K split from the whole problem shape, T included, so the same token row got different bits from a 37-row chunk
-// than from a 512-row one.  One algorithm is therefore chosen per weight shape (types, N, K, ldy) at the width a full
-// window is read with, with split-K 1 so the K reduction stays one pass, and every width of that shape runs it through
+// than from a 512-row one.  We pick one algorithm per shape and output alignment at the width of a full window,
+// with split-K 1 so the K reduction stays one pass, and every width of that shape runs it through
 // cublasLt.  Some split-K 1 kernels still give a row other bits at another width, so the pick is the heuristic's first
 // candidate that gives a row the same bits at every probed width up to that window, tested once on random data; when
 // none does, or the card has no room for the test, the heuristic's first runs and says so.  A shape with no candidate
@@ -235,7 +236,7 @@ struct Pinned {
 };
 
 std::mutex g_pin_mu;
-std::map<std::tuple<int, int64_t, int64_t, int64_t>, Pinned> g_pinned;
+std::map<std::tuple<int, int64_t, int64_t, int64_t, uint32_t>, Pinned> g_pinned;
 cublasLtHandle_t g_pin_lt = nullptr;   // made on the main card (CUDA 0): the heuristic runs there
 
 // Values in [-1, 1) from a hash of the index, for the same-bits test.
@@ -345,9 +346,11 @@ int first_same_bits(cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t a,
     return found;
 }
 
-Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
+Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, const float* Y, size_t ws) {
+    // C and D share Y. A slice can have less than cuBLASLt's default 256-byte alignment.
+    const uint32_t alignment = 1u << std::min(8, std::countr_zero((uintptr_t) Y));
     std::lock_guard<std::mutex> lk(g_pin_mu);
-    Pinned& p = g_pinned[std::make_tuple(type, N, K, ldy)];
+    Pinned& p = g_pinned[std::make_tuple(type, N, K, ldy, alignment)];
     if (p.tried) return p;
     p.tried = true;
     int cur = 0;
@@ -368,6 +371,8 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
          cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS &&
          cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof ws) ==
              CUBLAS_STATUS_SUCCESS;
+    for (auto attr : {CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES})
+        ok = ok && cublasLtMatmulPreferenceSetAttribute(pref, attr, &alignment, sizeof alignment) == CUBLAS_STATUS_SUCCESS;
     cublasLtMatmulHeuristicResult_t rs[16]{};
     int got = 0;
     if (ok) ok = cublasLtMatmulAlgoGetHeuristic(g_pin_lt, p.op, p.a, b, c, c, pref, 16, rs, &got) == CUBLAS_STATUS_SUCCESS;
@@ -668,7 +673,7 @@ void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int
     if (lt_ != nullptr && (device_ == 0 || basalt::core::diagnostics().main_card_bits)) {
         // The shape's one algorithm, whatever this launch's width (#132).  A peer stage keeps its own cuBLAS choice
         // unless the diagnostic asks it to read with the main card's bits, as before.
-        Pinned& p = pinned(type, N, K, ldy, ws_bytes_);
+        Pinned& p = pinned(type, N, K, ldy, Y, ws_bytes_);
         if (p.ok && p.need_ws <= ws_bytes_) {
             const PinnedWidth w = pinned_layouts(p, (cublasLtHandle_t) lt_, device_, type, N, K, T, ldy);
             if (w.b != nullptr && w.ok && w.need_ws <= ws_bytes_) {
